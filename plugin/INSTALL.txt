@@ -51,7 +51,7 @@ it.
 
 Option B — LuaRocks, from the packed rock, then enable it in kong.conf:
 
-    luarocks install kong-plugin-reva-ai-runtime-authorization-2.1.0-1.all.rock
+    luarocks install kong-plugin-reva-ai-runtime-authorization-2.2.0-1.all.rock
 
     plugins = bundled,reva-ai-runtime-authorization
 
@@ -86,8 +86,9 @@ auth_token is required; everything else has a working default.
                       Use a vault reference in production.
 
 The policy evaluates every matching call against Reva Trust Guardian on
-reva_host. The user comes from the JWT. An allow returns a transaction token,
-which the policy adds to the upstream request.
+reva_host. The user comes from the JWT on the first call of a turn, and from the
+transaction token on a later hop. An allow returns a transaction token, which the
+policy adds to the upstream request.
 
 Example AI Policy configuration:
 
@@ -115,11 +116,13 @@ MCP endpoints stream over SSE and additionally need:
 
 The policy joins the hops of one turn only if every service in the chain passes
 on what it received. Each agent must send these headers, spelled as shown, on
-every call it makes through the gateway: to a model, an MCP server or another
+the calls it makes through the gateway: to a model, an MCP server or another
 agent.
 
-    Authorization: Bearer <JWT>   on every call. The end user's token, unchanged.
-                                  A call without it is refused with 401.
+    Authorization: Bearer <JWT>   on the first call of a turn. The end user's
+                                  token, unchanged. Later hops need only the
+                                  transaction token. A first call without it is
+                                  refused with 401.
     traceparent                   on every call. Start one per user message, then
                                   forward it unchanged. Without it Reva cannot
                                   link a call to its turn.
@@ -127,14 +130,14 @@ agent.
                                   Trust Guardian and added by the policy to the
                                   upstream request. Forward it exactly as
                                   received. Its presence marks a later hop.
-    the thread id                 on the first call of a turn only, at the place
+    the thread id                 on the first call of a turn, at the place
                                   session_key names (default: the header
                                   X-Reva-Session-Id).
 
 A call with no X-Transaction-Token is treated as the first call of a turn: the
 user comes from the JWT, and the thread id is read. A call that carries one is a
-later hop: Reva takes the agent and the user from the token, and no thread id is
-needed.
+later hop: Reva takes the agent and the user from the token, and no JWT or thread
+id is needed. A call with neither a JWT nor a token is refused with 401.
 
 The transaction token is short-lived. A call made after it has expired is
 refused with "authorization service unavailable", and the data plane log shows
@@ -160,7 +163,7 @@ Then repeat with a JWT (the claim named by jwt_user_claim, default sub):
 
 Decisions are logged at info level, one line per call:
 
-    [reva-ai-runtime-authorization] invokeModel gpt-4o allowed=true status=200 latency_ms=412.3
+    [reva-ai-runtime-authorization] invokeModel gpt-4o allowed=true status=200 latency_ms=42.3
 
 When the first call of a turn completes, the policy reports the turn to Reva
 Trust Guardian, on a best-effort basis. A streamed A2A response (message/stream)
