@@ -37,7 +37,7 @@ return {
 
           -- Enforcement: what happens to a denied call ────────────────────
           { monitor_mode = {
-              description = "Evaluate every call and log the verdict, but never block. Use it to see what policy would refuse before you enforce it.",
+              description = "Evaluate every call and log the verdict, but do not block a call that policy denies. If Reva Trust Guardian gives no decision, the call is still refused unless `fail_open` is on. Use it to see what policy would refuse before you enforce it.",
               type = "boolean",
               default = false,
           } },

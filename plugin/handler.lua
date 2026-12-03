@@ -78,7 +78,7 @@ local RevaRTG = {
   -- transformer plugins (request-transformer 801) so we evaluate the request
   -- as the client actually sent it.
   PRIORITY = 1000,
-  VERSION  = "2.1.0",
+  VERSION  = "2.2.0",
 }
 
 
@@ -1456,9 +1456,13 @@ function RevaRTG:access(conf)
     return
   end
 
-  -- Token evaluation takes the user from the JWT as subject/principal.
+  -- Identity. The first call of a turn names the user with a JWT. A later hop
+  -- carries the transaction token that Reva issued, and Reva takes the user and
+  -- the calling agent from it, so a later hop needs no JWT. A call needs one or
+  -- the other.
+  local prior_txn = inbound_txn_token()
   local user, user_err = resolve_user(conf)
-  if user == "" then
+  if user == "" and prior_txn == "" then
     return kong.response.exit(401, {
       message = conf.deny_message,
       reason  = user_err or "missing user identity",
@@ -1517,7 +1521,6 @@ function RevaRTG:access(conf)
   -- transmission.role is the speaker Reva records for the turn. Earlier user
   -- requests are recalled only from hops with role=user, so the first call (the
   -- end user's utterance) is "user". Later hops stay "agent".
-  local prior_txn = inbound_txn_token()
   local hop_role = "agent"
   if prior_txn == "" then
     hop_role = "user"
@@ -1540,6 +1543,7 @@ function RevaRTG:access(conf)
     kong.log.info("[reva-ai-runtime-authorization] nested hop: omitting body subject/principal; ",
                   "prior txn token present (", #prior_txn, " bytes)")
   end
+
   -- The thread is recorded on the first hop of a turn only. A later hop
   -- carries the prior transaction token and Reva joins it to the thread through
   -- the trace id, so sending the thread id again could only split the thread
@@ -1583,8 +1587,12 @@ function RevaRTG:access(conf)
     })
   end
 
-  kong.log.notice("[reva-ai-runtime-authorization] evaluating ", call.action, " ", call.res_id,
-                  " payload=", payload)
+  -- The payload carries the prompt text and the context pairs, so it is logged
+  -- only while debugging.
+  if conf.debug then
+    kong.log.notice("[reva-ai-runtime-authorization] evaluating ", call.action, " ", call.res_id,
+                    " payload=", payload)
+  end
 
   local started = ngx.now()
   local res, err = call_rtg(conf, payload, traceparent, request_id,
@@ -1655,7 +1663,8 @@ function RevaRTG:access(conf)
     -- log level that is kept, and marked so nobody reads it as an allow.
     if conf.monitor_mode then
       kong.log.warn("[reva-ai-runtime-authorization] MONITOR would deny ", call.action, " ", call.res_id,
-                    " for ", user, ": ", reason, " (proxying anyway)")
+                    " for ", (user ~= "" and user or "the transaction token"), ": ", reason,
+                    " (proxying anyway)")
       kong.ctx.shared.reva_monitor_would_deny = true
     else
       -- No summarize/clear on deny; hop_ttl GC. Next turn mints a new TP.

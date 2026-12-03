@@ -2,7 +2,7 @@
   "reva_host": "Host or base URL of your Reva tenant, for example `api.example.reva.ai`. Defaults to `api.reva.ai`; a value you set overrides it. Host-only values are called over HTTPS.",
   "auth_token": "Bearer token Kong presents to Reva Trust Guardian on every evaluation. Find it in the Reva console under Settings. This field is referenceable — store it in a vault rather than inline.",
   "ssl_verify": "Verify the TLS certificate presented by Reva Trust Guardian. Turn this off only against a test instance with a self-signed certificate.",
-  "monitor_mode": "Evaluate every call and log the verdict, but never block. Use it to see what policy would refuse before you enforce it.",
+  "monitor_mode": "Evaluate every call and log the verdict, but do not block a call that policy denies. If Reva Trust Guardian gives no decision, the call is still refused unless `fail_open` is on. Use it to see what policy would refuse before you enforce it.",
   "fail_open": "Proxy the request when Reva Trust Guardian cannot be reached or returns no decision. Off by default, so an outage refuses calls rather than passing them unevaluated.",
   "deny_status": "HTTP status returned when a call is refused, either by policy or because no decision could be obtained.",
   "deny_message": "Message returned to the caller in the response body when a call is refused. The specific reason is returned alongside it.",

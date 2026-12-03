@@ -30,10 +30,10 @@ On every request, in the `access` phase:
    the Service URL. Anything that matches none of those shapes is proxied
    untouched.
 
-2. **Resolve identity.** The user comes from the JWT claim named by
-   `jwt_user_claim` (default `sub`). On the first call of a turn that user is
-   the caller; on a later hop Reva takes the agent and the user from the
-   transaction token the call carries.
+2. **Resolve identity.** On the first call of a turn the user comes from the JWT
+   claim named by `jwt_user_claim` (default `sub`). On a later hop Reva takes
+   the agent and the user from the transaction token the call carries, and the
+   call needs no JWT. A call that carries neither is refused with `401`.
 
 3. **Correlate the turn.** The inbound `traceparent` is reused, or created when
    absent, and forwarded upstream. Its trace id ties the hops of one turn
@@ -72,16 +72,17 @@ another agent.
 
 | Header | Send it | What it does |
 |---|---|---|
-| `Authorization: Bearer <JWT>` | on every call | Names the user, through `jwt_user_claim`. Forward the end user's token unchanged. A call without it is refused with `401`. |
+| `Authorization: Bearer <JWT>` | on the first call of a turn | Names the user, through `jwt_user_claim`. Send the end user's token unchanged. Later hops do not need it. A first call without it is refused with `401`. |
 | `traceparent` | on every call | The W3C trace context. Its trace id makes separate calls one turn. The first service starts one per user message; every later call forwards it unchanged. If it is missing, the policy creates one and Reva cannot link the call to its turn. |
 | `X-Transaction-Token` | on every call after the first | Issued by Reva Trust Guardian on an allow and added by the policy to the upstream request. Forward it exactly as received. Its presence marks a later hop. |
 | the thread id, at the place `session_key` names (default: header `X-Reva-Session-Id`) | on the first call of a turn only | Groups the turns of one chat. Later hops do not need it. |
 
 A call with no `X-Transaction-Token` is the first call of a turn: the user comes
 from the JWT, and the thread id is read. A call that carries one is a later hop:
-Reva takes the agent and the user from the token, and no thread id is needed. An
-agent that drops the token therefore makes its next call look like a new first
-call by the user.
+Reva takes the agent and the user from the token, and no JWT or thread id is
+needed. An agent that drops the token therefore makes its next call look like a
+new first call: it is refused with `401` unless the call also carries the user's
+JWT, and then it counts as a new first call by the user.
 
 The transaction token is short-lived; Reva sets the lifetime for your
 deployment. A service that waits too long between receiving a request and making
@@ -171,7 +172,7 @@ in the policy form.
 
 | Field | Default | Description |
 |---|---|---|
-| `monitor_mode` | `false` | Evaluate every call and log the verdict, but never block. Use it to see what policy would refuse before you enforce it. |
+| `monitor_mode` | `false` | Evaluate every call and log the verdict, but do not block a call that policy denies. If Reva Trust Guardian gives no decision, the call is still refused unless `fail_open` is on. Use it to see what policy would refuse before you enforce it. |
 | `fail_open` | `false` | Proxy the request when Reva Trust Guardian cannot be reached or returns no decision. Off by default, so an outage refuses calls rather than passing them unevaluated. |
 | `deny_status` | `403` | HTTP status returned when a call is refused, either by policy or because no decision could be obtained. |
 | `deny_message` | `Blocked by Reva` | Message returned to the caller in the response body when a call is refused. The specific reason is returned alongside it. |
@@ -224,13 +225,13 @@ Custom Policy with `type` `installed`, sending only `schema.lua` as `schema`:
 
 ```sh
 luarocks make
-luarocks pack kong-plugin-reva-ai-runtime-authorization 2.1.0-1
+luarocks pack kong-plugin-reva-ai-runtime-authorization 2.2.0-1
 ```
 
 Then on each data plane node:
 
 ```sh
-luarocks install kong-plugin-reva-ai-runtime-authorization-2.1.0-1.all.rock
+luarocks install kong-plugin-reva-ai-runtime-authorization-2.2.0-1.all.rock
 ```
 
 and add `reva-ai-runtime-authorization` to the `plugins` directive in

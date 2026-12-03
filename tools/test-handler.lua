@@ -626,5 +626,90 @@ do
           and t.exit == nil, #t.calls .. " calls")
 end
 
+print("Identity: a JWT or a transaction token")
+do
+  local function u(s) return (b64enc(s):gsub("+", "-"):gsub("/", "_"):gsub("=", "")) end
+  local function jwt_with(claims) return u('{"alg":"HS256"}') .. "." .. u(cjson.encode(claims)) .. ".c2ln" end
+  local rpc = cjson.encode({ jsonrpc = "2.0", id = "1", method = "message/send",
+    params = { message = { parts = { { text = "hi" } } } } })
+  local function call(name, extra)
+    return run(name, { path = "/a2a/x", raw = rpc, extra = extra })
+  end
+  local a, t
+
+  -- A later hop: the transaction token alone, with no Authorization header.
+  a, t = call("id-token-only", { authorization = "", ["x-transaction-token"] = "prior-token" })
+  check("a later hop with only the transaction token is evaluated, not refused", a ~= nil and t.exit == nil,
+        t.exit and t.exit.status)
+  check("  no subject or principal is sent", a and a.subject == nil and a.principal == nil)
+  check("  the hop is recorded as the agent's", a and a.transmission.role == "agent", a and a.transmission.role)
+  check("  the token goes to Reva and no Authorization does",
+        t.captured.headers["X-Transaction-Token"] == "prior-token" and t.captured.headers["Authorization"] == nil)
+  check("  no groups are sent", a and a.entities == nil)
+
+  a, t = call("id-token-alias", { authorization = "", ["x-reva-token"] = "alias-token" })
+  check("the X-REVA-TOKEN alias works the same way", a ~= nil and t.exit == nil
+        and t.captured.headers["X-Transaction-Token"] == "alias-token")
+
+  a, t = call("id-token-junk-bearer", { authorization = "Bearer not-a-jwt", ["x-transaction-token"] = "prior-token" })
+  check("a later hop with a bearer that is not a JWT is evaluated, and the bearer is not sent on",
+        a ~= nil and t.exit == nil and t.captured.headers["Authorization"] == nil)
+
+  -- Neither a JWT nor a token is still refused, before Reva is called.
+  a, t = call("id-neither", { authorization = "" })
+  check("neither a JWT nor a token: 401 and Reva is not called",
+        a == nil and t.exit and t.exit.status == 401 and #t.calls == 0, t.exit and t.exit.status)
+  check("  the reason names the missing bearer",
+        t.exit and t.exit.body.reason == "missing Authorization bearer token", t.exit and t.exit.body.reason)
+
+  a, t = call("id-junk-first", { authorization = "Bearer not-a-jwt" })
+  check("a first call with a bearer that is not a JWT: 401",
+        a == nil and t.exit and t.exit.status == 401 and t.exit.body.reason == "Authorization bearer token is not a JWT")
+
+  a, t = call("id-empty-claim", { authorization = "Bearer " .. jwt_with({ sub = "" }) })
+  check("a first call whose user claim is empty: 401 with the claim named in single quotes",
+        a == nil and t.exit and t.exit.status == 401 and t.exit.body.reason == "jwt claim 'sub' is empty",
+        t.exit and t.exit.body.reason)
+
+  -- Groups are read from the JWT but not sent: Reva does not accept caller entities
+  -- on a call that asks for a transaction token yet.
+  a, t = call("id-groups", { authorization = "Bearer " .. jwt_with({ sub = "alice", groups = { "Finance", "Support" } }) })
+  check("a first call whose JWT has groups sends no entities", a ~= nil and a.entities == nil,
+        a and a.entities and cjson.encode(a.entities))
+  check("  the user is still the subject and principal of a first call",
+        a and a.subject.id == "alice" and a.principal.id == "alice")
+
+  a, t = call("id-later-with-jwt", { authorization = "Bearer " .. jwt_with({ sub = "alice", groups = { "Finance" } }),
+                                     ["x-transaction-token"] = "prior-token" })
+  check("a later hop that also carries a JWT sends no entities, and still no subject or principal",
+        a and a.entities == nil and a.subject == nil and a.principal == nil)
+  check("  and the JWT goes to Reva with the token", t.captured.headers["Authorization"] ~= nil
+        and t.captured.headers["X-Transaction-Token"] == "prior-token")
+end
+
+print("Logging: the evaluation payload only while debugging")
+do
+  local logged = {}
+  local saved = lg.notice
+  lg.notice = function(...) logged[#logged + 1] = table.concat({ ... }) end
+  local rpc = cjson.encode({ jsonrpc = "2.0", id = "1", method = "message/send",
+    params = { message = { parts = { { text = "a secret prompt" } } } } })
+
+  logged = {}
+  run("log-off", { path = "/a2a/x", raw = rpc })
+  local seen = false
+  for _, line in ipairs(logged) do if line:find("payload=", 1, true) then seen = true end end
+  check("debug off: the payload, with the prompt text, is not logged at notice", not seen, table.concat(logged, " | "))
+
+  CONF.debug = true
+  logged = {}
+  run("log-on", { path = "/a2a/x", raw = rpc })
+  CONF.debug = false
+  local found
+  for _, line in ipairs(logged) do if line:find("payload=", 1, true) then found = line end end
+  check("debug on: the payload is logged at notice", found ~= nil and found:find("a secret prompt", 1, true) ~= nil)
+  lg.notice = saved
+end
+
 print(string.format("\n%d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)

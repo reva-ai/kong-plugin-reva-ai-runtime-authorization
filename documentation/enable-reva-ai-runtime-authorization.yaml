@@ -18,8 +18,8 @@ extended_description: |
   1. Keep `request_buffering` enabled on the routes the policy covers — it reads
      the request body to classify the call. MCP endpoints stream over SSE and
      additionally need `response_buffering` disabled.
-  1. Authenticate callers before their requests reach the policy, so that each
-     one presents a user JWT.
+  1. Authenticate callers before their requests reach the policy, so that the
+     first call of every turn presents a user JWT.
 
 title: 'Attach Reva AI Runtime Authorization'
 

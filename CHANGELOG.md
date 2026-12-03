@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.2.0
+
+- A later hop no longer needs the user's JWT. The first call of a turn names the
+  user with the JWT, and every later call carries the transaction token that
+  Reva issued. A call needs one or the other, and a call with neither is still
+  refused with `401`.
+- Logs the request sent to Reva, which carries the prompt text and the context
+  pairs, only when `debug` is on. Earlier releases logged it at `notice` level
+  on every call, so it reached the data plane log by default.
+- Corrects the `monitor_mode` description: a call that policy denies is not
+  blocked, but a call with no decision from Reva is still refused unless
+  `fail_open` is on.
+- Installs from the packed rock, `kong-plugin-reva-ai-runtime-authorization-2.2.0-1.all.rock`.
+
 ## 2.1.0
 
 - Sends name/value pairs from the request body to Reva as context: the
