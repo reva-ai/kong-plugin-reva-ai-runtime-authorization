@@ -51,6 +51,7 @@ local T = {}
 local function reset(t)
   T = t
   T.captured, T.exit, T.buffering, T.invalidated = nil, nil, false, {}
+  T.response_headers, T.upstream_headers, T.cleared_headers = {}, {}, {}
   T.shared = {}
   T.store = {}
   T.calls = {}
@@ -65,6 +66,9 @@ local fake_httpc = {
       -- A Reva that turns away any request carrying context.
       if T.reject_context and T.captured.body["rtg/a2a"].context then
         return { status = 400, body = '{"decision":false,"context":{"reason":"invalid Cedar context"}}' }
+      end
+      if T.rtg_body then
+        return { status = T.rtg_status or 200, body = T.rtg_body }
       end
       return { status = 200, body = '{"decision":true,"token":"minted-token"}' }
     end
@@ -100,6 +104,7 @@ _G.kong = {
     get_path = function() return T.path end,
     get_method = function() return T.method or "POST" end,
     get_header = function(n) return T.headers and T.headers[n:lower()] end,
+    get_headers = function() return T.headers or {} end,
     get_scheme = function() return "https" end,
     get_host = function() return "gw.example.com" end,
     get_body = function()
@@ -113,10 +118,22 @@ _G.kong = {
     end,
     get_raw_body = function() return T.raw end,
   },
-  response = { exit = function(status, body) T.exit = { status = status, body = body } end },
+  response = {
+    exit = function(status, body, headers)
+      T.exit = { status = status, body = body, headers = headers }
+    end,
+    set_header = function(name, value)
+      T.response_headers[name] = value
+    end,
+  },
   service = {
     request = {
-      set_header = function() end,
+      set_header = function(name, value)
+        T.upstream_headers[name] = value
+      end,
+      clear_header = function(name)
+        T.cleared_headers[#T.cleared_headers + 1] = name
+      end,
       enable_buffering = function() T.buffering = true end,
     },
     response = {
@@ -141,7 +158,8 @@ end
 local function run(name, req)
   reset({ method = req.method or "POST", path = req.path, raw = req.raw,
           reject_context = req.reject_context,
-          headers = { ["x-transaction-token"] = req.txn, ["x-reva-session-id"] = req.thread,
+          rtg_body = req.rtg_body, rtg_status = req.rtg_status,
+          headers = { ["txn-token"] = req.txn, ["x-reva-session-id"] = req.thread,
                       ["content-type"] = req.ct or "application/json",
                       authorization = "Bearer " .. jwt("alice"),
                       traceparent = req.traceparent or ("00-" .. string.rep("a", 31) .. tostring(#name % 10) .. "-bbbbbbbbbbbbbbbb-01") } })
@@ -385,7 +403,7 @@ do
   a = run("th4", { path = "/a2a/x", raw = rpc("A"), thread = "A", txn = "tok", traceparent = tp })
   check("later hop with the same id sends none", a and a.threadId == nil and sent_header() == nil)
   check("  later hop still sends no subject or principal and forwards the token",
-        a and a.subject == nil and a.principal == nil and T.captured.headers["X-Transaction-Token"] == "tok")
+        a and a.subject == nil and a.principal == nil and T.captured.headers["Txn-Token"] == "tok")
 
   a = run("th5", { path = "/mcp/x", raw = cjson.encode({ jsonrpc = "2.0", id = 1, method = "tools/call",
         params = { name = "open_ticket", arguments = { a = "b" } } }), thread = "A", txn = "tok", traceparent = tp })
@@ -638,20 +656,36 @@ do
   local a, t
 
   -- A later hop: the transaction token alone, with no Authorization header.
-  a, t = call("id-token-only", { authorization = "", ["x-transaction-token"] = "prior-token" })
+  a, t = call("id-token-only", { authorization = "", ["txn-token"] = "prior-token" })
   check("a later hop with only the transaction token is evaluated, not refused", a ~= nil and t.exit == nil,
         t.exit and t.exit.status)
   check("  no subject or principal is sent", a and a.subject == nil and a.principal == nil)
   check("  the hop is recorded as the agent's", a and a.transmission.role == "agent", a and a.transmission.role)
   check("  the token goes to Reva and no Authorization does",
-        t.captured.headers["X-Transaction-Token"] == "prior-token" and t.captured.headers["Authorization"] == nil)
+        t.captured.headers["Txn-Token"] == "prior-token" and t.captured.headers["Authorization"] == nil)
   check("  no groups are sent", a and a.entities == nil)
 
   a, t = call("id-token-alias", { authorization = "", ["x-reva-token"] = "alias-token" })
-  check("the X-REVA-TOKEN alias works the same way", a ~= nil and t.exit == nil
-        and t.captured.headers["X-Transaction-Token"] == "alias-token")
+  check("legacy X-REVA-TOKEN is accepted as a later-hop token",
+        a ~= nil and t.exit == nil and t.captured.headers["Txn-Token"] == "alias-token",
+        t.exit and t.exit.status)
 
-  a, t = call("id-token-junk-bearer", { authorization = "Bearer not-a-jwt", ["x-transaction-token"] = "prior-token" })
+  a, t = call("id-token-legacy", { authorization = "", ["x-transaction-token"] = "legacy-token" })
+  check("legacy X-Transaction-Token is accepted as a later-hop token",
+        a ~= nil and t.exit == nil and t.captured.headers["Txn-Token"] == "legacy-token",
+        t.exit and t.exit.status)
+
+  a, t = call("id-token-mint", {})
+  check("an allow injects Txn-Token and legacy X-REVA-TOKEN upstream",
+        t.upstream_headers["Txn-Token"] == "minted-token"
+          and t.upstream_headers["X-REVA-TOKEN"] == "minted-token",
+        t.upstream_headers["Txn-Token"])
+  check("  and echoes both on the HTTP response",
+        t.response_headers["Txn-Token"] == "minted-token"
+          and t.response_headers["X-REVA-TOKEN"] == "minted-token",
+        t.response_headers["Txn-Token"])
+
+  a, t = call("id-token-junk-bearer", { authorization = "Bearer not-a-jwt", ["txn-token"] = "prior-token" })
   check("a later hop with a bearer that is not a JWT is evaluated, and the bearer is not sent on",
         a ~= nil and t.exit == nil and t.captured.headers["Authorization"] == nil)
 
@@ -680,11 +714,11 @@ do
         a and a.subject.id == "alice" and a.principal.id == "alice")
 
   a, t = call("id-later-with-jwt", { authorization = "Bearer " .. jwt_with({ sub = "alice", groups = { "Finance" } }),
-                                     ["x-transaction-token"] = "prior-token" })
+                                     ["txn-token"] = "prior-token" })
   check("a later hop that also carries a JWT sends no entities, and still no subject or principal",
         a and a.entities == nil and a.subject == nil and a.principal == nil)
   check("  and the JWT goes to Reva with the token", t.captured.headers["Authorization"] ~= nil
-        and t.captured.headers["X-Transaction-Token"] == "prior-token")
+        and t.captured.headers["Txn-Token"] == "prior-token")
 end
 
 print("Logging: the evaluation payload only while debugging")
@@ -709,6 +743,149 @@ do
   for _, line in ipairs(logged) do if line:find("payload=", 1, true) then found = line end end
   check("debug on: the payload is logged at notice", found ~= nil and found:find("a secret prompt", 1, true) ~= nil)
   lg.notice = saved
+end
+
+print("Wait-mode approval tokens")
+do
+  local openai = cjson.encode({ model = "gpt-4o", messages = { { role = "user", content = "hi" } } })
+  local function ask_json(token)
+    return cjson.encode({
+      decision = false,
+      context = {
+        obligations = { {
+          id = "urn:reva:obligation:approval",
+          fulfillment = "hitl-required",
+          approvable = true,
+          hitl = token and {
+            approval_token = token,
+            token_id = "jti-1",
+            expires_at = "2030-01-02T03:04:05Z",
+          } or { token_id = "jti-empty" },
+          ask_details = { reason = "manager must approve" },
+        } },
+      },
+    })
+  end
+  local ask_body = ask_json("compact.approval.token")
+
+  local a, t
+  a, t = run("approval-required", { path = "/llm/v1/chat/completions", raw = openai, rtg_body = ask_body })
+  check("an approvable deny exits with approval_required and the token",
+        t.exit and t.exit.status == 403
+        and t.exit.body.approval_required == true
+        and t.exit.body.approval_token == "compact.approval.token"
+        and t.exit.body.token_id == "jti-1"
+        and t.exit.body.message == "Blocked by Reva",
+        t.exit and cjson.encode(t.exit.body))
+  check("an approvable deny sets X-Reva-Approval-Token on the response",
+        t.exit and t.exit.headers
+        and t.exit.headers["X-Reva-Approval-Token"] == "compact.approval.token",
+        t.exit and cjson.encode(t.exit.headers))
+  check("an approvable deny sets X-Reva-Approval-Message from ask_details",
+        t.exit and t.exit.headers
+        and t.exit.headers["X-Reva-Approval-Message"] == "manager must approve"
+        and t.exit.body.ask_reason == "manager must approve",
+        t.exit and cjson.encode(t.exit))
+
+  -- RTG serializes ask_details as a string reason, not { reason = "..." }.
+  local ask_body_rtg = cjson.encode({
+    decision = false,
+    context = {
+      obligations = { {
+        id = "urn:reva:obligation:approval",
+        fulfillment = "hitl-required",
+        approvable = true,
+        hitl = {
+          approval_token = "compact.approval.token",
+          token_id = "jti-1",
+          expires_at = "2030-01-02T03:04:05Z",
+        },
+        ask_details = "Opening a ticket needs manager approval",
+      } },
+    },
+  })
+  a, t = run("approval-string-ask-details", {
+    path = "/llm/v1/chat/completions", raw = openai, rtg_body = ask_body_rtg,
+  })
+  check("string ask_details becomes X-Reva-Approval-Message",
+        t.exit and t.exit.headers
+        and t.exit.headers["X-Reva-Approval-Message"] == "Opening a ticket needs manager approval"
+        and t.exit.body.ask_reason == "Opening a ticket needs manager approval",
+        t.exit and cjson.encode(t.exit))
+
+  local saved_status = CONF.deny_status
+  CONF.deny_status = 409
+  a, t = run("approval-custom-status", {
+    path = "/llm/v1/chat/completions", raw = openai, rtg_body = ask_body,
+  })
+  CONF.deny_status = saved_status
+  check("an approvable deny uses a non-default deny_status with the header",
+        t.exit and t.exit.status == 409
+        and t.exit.body.approval_required == true
+        and t.exit.headers
+        and t.exit.headers["X-Reva-Approval-Token"] == "compact.approval.token",
+        t.exit and (tostring(t.exit.status) .. " " .. cjson.encode(t.exit.headers or {})))
+
+  a, t = run("approval-http-403", {
+    path = "/llm/v1/chat/completions", raw = openai,
+    rtg_body = ask_body, rtg_status = 403,
+  })
+  check("an approvable deny from Reva HTTP 403 still sets the header",
+        t.exit and t.exit.status == 403
+        and t.exit.body.approval_required == true
+        and t.exit.headers
+        and t.exit.headers["X-Reva-Approval-Token"] == "compact.approval.token",
+        t.exit and cjson.encode(t.exit))
+
+  a, t = run("approval-forward", {
+    path = "/llm/v1/chat/completions", raw = openai,
+    extra = { ["x-reva-approval-token"] = "compact.approval.token" },
+  })
+  check("X-Reva-Approval-Token on the request is forwarded to Reva",
+        a ~= nil and t.captured.headers["X-Reva-Approval-Token"] == "compact.approval.token",
+        t.captured and t.captured.headers["X-Reva-Approval-Token"])
+  local cleared = false
+  for _, name in ipairs(t.cleared_headers or {}) do
+    if name == "X-Reva-Approval-Token" then cleared = true end
+  end
+  check("inbound X-Reva-Approval-Token is cleared before upstream",
+        cleared, table.concat(t.cleared_headers or {}, ","))
+
+  a, t = run("plain-deny", {
+    path = "/llm/v1/chat/completions", raw = openai,
+    rtg_body = '{"decision":false,"context":{"reason":"forbidden"}}',
+  })
+  check("a plain deny has no approval_required fields",
+        t.exit and t.exit.status == 403
+        and t.exit.body.approval_required == nil
+        and t.exit.body.approval_token == nil,
+        t.exit and cjson.encode(t.exit.body))
+  check("a plain deny has no X-Reva-Approval-Token header",
+        t.exit and t.exit.headers == nil,
+        t.exit and cjson.encode(t.exit.headers))
+
+  a, t = run("approvable-no-token", {
+    path = "/llm/v1/chat/completions", raw = openai,
+    rtg_body = ask_json(nil),
+  })
+  check("an approvable obligation without a token is a plain deny",
+        t.exit and t.exit.status == 403
+        and t.exit.body.approval_required == nil
+        and t.exit.body.approval_token == nil
+        and t.exit.headers == nil,
+        t.exit and cjson.encode(t.exit))
+
+  local saved_monitor = CONF.monitor_mode
+  CONF.monitor_mode = true
+  a, t = run("approval-monitor", {
+    path = "/llm/v1/chat/completions", raw = openai, rtg_body = ask_body,
+  })
+  CONF.monitor_mode = saved_monitor
+  check("monitor mode proxies an ask with no exit and no approval header",
+        t.exit == nil
+        and t.shared.reva_monitor_would_deny == true
+        and (not t.response_headers or t.response_headers["X-Reva-Approval-Token"] == nil),
+        t.exit and cjson.encode(t.exit))
 end
 
 print(string.format("\n%d passed, %d failed", pass, fail))

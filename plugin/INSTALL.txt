@@ -51,7 +51,7 @@ it.
 
 Option B — LuaRocks, from the packed rock, then enable it in kong.conf:
 
-    luarocks install kong-plugin-reva-ai-runtime-authorization-2.2.0-1.all.rock
+    luarocks install kong-plugin-reva-ai-runtime-authorization-2.3.2-1.all.rock
 
     plugins = bundled,reva-ai-runtime-authorization
 
@@ -126,7 +126,7 @@ agent.
     traceparent                   on every call. Start one per user message, then
                                   forward it unchanged. Without it Reva cannot
                                   link a call to its turn.
-    X-Transaction-Token           on every call after the first. Issued by Reva
+    Txn-Token                     on every call after the first. Issued by Reva
                                   Trust Guardian and added by the policy to the
                                   upstream request. Forward it exactly as
                                   received. Its presence marks a later hop.
@@ -134,14 +134,14 @@ agent.
                                   session_key names (default: the header
                                   X-Reva-Session-Id).
 
-A call with no X-Transaction-Token is treated as the first call of a turn: the
-user comes from the JWT, and the thread id is read. A call that carries one is a
-later hop: Reva takes the agent and the user from the token, and no JWT or thread
-id is needed. A call with neither a JWT nor a token is refused with 401.
+A call with no Txn-Token is treated as the first call of a turn: the user comes
+from the JWT, and the thread id is read. A call that carries one is a later hop:
+Reva takes the agent and the user from the token, and no JWT or thread id is
+needed. A call with neither a JWT nor a token is refused with 401.
 
 The transaction token is short-lived. A call made after it has expired is
 refused with "authorization service unavailable", and the data plane log shows
-"X-Transaction-Token validation failed".
+a transaction token validation failure.
 
 
 6. VERIFY
