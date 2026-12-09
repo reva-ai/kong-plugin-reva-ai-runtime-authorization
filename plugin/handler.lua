@@ -5,9 +5,10 @@
 -- access: classify the call and ask Reva Trust Guardian for a decision. The
 -- prompt is at the root of the request and the Reva fields are in their own
 -- block; an allow returns a transaction token. A token carried in by an
--- earlier hop goes to Reva as X-Transaction-Token (inbound accepts
--- X-Transaction-Token or X-REVA-TOKEN), and the token returned on an allow is
--- forwarded upstream under both names. When an earlier hop's token is present,
+-- earlier hop goes to Reva as Txn-Token (draft OAUTH transaction-tokens), and
+-- the token returned on an allow is forwarded upstream as Txn-Token and
+-- X-REVA-TOKEN (legacy alias, same as the AWS interceptor).
+-- When an earlier hop's token is present,
 -- no subject or principal is sent, because Reva takes them from the token. The
 -- first call of a turn sends the user from the JWT. Authorization is the
 -- caller's user JWT; X-API-Token is the gateway credential.
@@ -78,7 +79,7 @@ local RevaRTG = {
   -- transformer plugins (request-transformer 801) so we evaluate the request
   -- as the client actually sent it.
   PRIORITY = 1000,
-  VERSION  = "2.2.0",
+  VERSION  = "2.3.2",
 }
 
 
@@ -1187,11 +1188,17 @@ local function header_token(name)
 end
 
 
--- Prior-hop transaction token from the caller. X-Transaction-Token is preferred.
+-- Prior-hop transaction token from the caller.
+-- Draft Txn-Token first; then legacy X-Transaction-Token / X-REVA-TOKEN
+-- (same fallback order as the AWS interceptor and LiteLLM guardrail).
 local function inbound_txn_token()
-  local txn = header_token("x-transaction-token")
-  if txn ~= "" then
-    return txn
+  local t = header_token("txn-token")
+  if t ~= "" then
+    return t
+  end
+  t = header_token("x-transaction-token")
+  if t ~= "" then
+    return t
   end
   return header_token("x-reva-token")
 end
@@ -1256,6 +1263,31 @@ local function reva_base_url(conf)
 end
 
 
+-- Inbound wait-mode approval token the caller already obtained (after a person
+-- approved). Proxies may fold repeated headers into one comma-separated value;
+-- Reva accepts both. Empty or missing returns nil.
+local function inbound_approval_token()
+  local headers = kong.request.get_headers()
+  local value = headers["x-reva-approval-token"]
+  if type(value) == "table" then
+    local parts = {}
+    for _, item in ipairs(value) do
+      if type(item) == "string" and item ~= "" then
+        parts[#parts + 1] = item
+      end
+    end
+    if #parts == 0 then
+      return nil
+    end
+    return concat(parts, ",")
+  end
+  if type(value) == "string" and value ~= "" then
+    return value
+  end
+  return nil
+end
+
+
 local function call_rtg(conf, payload, traceparent, request_id, user_bearer, txn_token, thread_id)
   local url = reva_base_url(conf) .. RTG_EVAL_PATH
 
@@ -1266,8 +1298,9 @@ local function call_rtg(conf, payload, traceparent, request_id, user_bearer, txn
 
   -- X-API-Token is the gateway credential. X-Reva-Token-Request asks Reva to
   -- return a transaction token on an allow. Authorization is the user access
-  -- JWT. An earlier hop's token is sent as X-Transaction-Token; Reva takes the
-  -- nested hop's subject (the calling agent) from it.
+  -- JWT. An earlier hop's token is sent as Txn-Token; Reva takes the nested
+  -- hop's subject (the calling agent) from it. A wait-mode approval token the
+  -- caller already obtained is sent as X-Reva-Approval-Token.
   local headers = {
       ["Content-Type"]          = "application/json",
     ["X-API-Token"]           = "Bearer " .. token,
@@ -1279,10 +1312,16 @@ local function call_rtg(conf, payload, traceparent, request_id, user_bearer, txn
     headers["Authorization"] = "Bearer " .. user_bearer
   end
   if type(txn_token) == "string" and txn_token ~= "" then
-    headers["X-Transaction-Token"] = txn_token
+    headers["Txn-Token"] = txn_token
   end
   if type(thread_id) == "string" and thread_id ~= "" then
     headers["X-Reva-Thread-Id"] = thread_id
+  end
+  local approval = inbound_approval_token()
+  if approval then
+    headers["X-Reva-Approval-Token"] = approval
+    -- Copied for Reva only — do not forward the approval token upstream.
+    kong.service.request.clear_header("X-Reva-Approval-Token")
   end
 
   local opts = {
@@ -1384,6 +1423,10 @@ end
 -- so a non-2xx status is not automatically a service failure. 200 and 403 are
 -- both real decisions; anything else means we could not get one, and the
 -- body's reason is surfaced so the cause is diagnosable.
+--
+-- Wait-mode HITL answers 200 with decision:false and an obligation marked
+-- approvable:true that carries hitl.approval_token. The caller must read
+-- decision, not the HTTP status.
 local function decision_from(res)
   local body = res.body
   local decoded = type(body) == "string" and body ~= "" and cjson.decode(body) or nil
@@ -1411,6 +1454,38 @@ local function decision_from(res)
     end
   end
   return nil, why
+end
+
+
+-- First wait-mode approval token on an obligation, if any. One token satisfies
+-- every asking layer on that call; we surface the first compact token we find.
+local function approval_from_decision(decoded)
+  local ctx = type(decoded) == "table" and decoded.context or nil
+  local obligations = type(ctx) == "table" and ctx.obligations or nil
+  if type(obligations) ~= "table" then
+    return nil
+  end
+  for _, obligation in ipairs(obligations) do
+    if type(obligation) == "table" and obligation.approvable == true then
+      local hitl = obligation.hitl
+      if type(hitl) == "table" and type(hitl.approval_token) == "string" and hitl.approval_token ~= "" then
+        -- RTG puts the ask reason as a string ask_details; older shapes used
+        -- { reason = "..." }. Fall back to the obligation id only when neither
+        -- is present so the response always has something to show.
+        local ask = obligation.ask_details
+        local reason = (type(ask) == "string" and ask ~= "" and ask)
+                    or (type(ask) == "table" and type(ask.reason) == "string" and ask.reason ~= "" and ask.reason)
+                    or obligation.id
+        return {
+          approval_token = hitl.approval_token,
+          token_id       = hitl.token_id,
+          expires_at     = hitl.expires_at,
+          reason         = reason,
+        }
+      end
+    end
+  end
+  return nil
 end
 
 
@@ -1514,9 +1589,9 @@ function RevaRTG:access(conf)
     resource.endpoint = kong_service_url()
   end
 
-  -- Later hops carry X-Transaction-Token; Reva derives the subject (the
-  -- token's agent) and the principal from it, so no subject or principal is
-  -- sent. The first call of a turn (no prior token) sends the User from the JWT.
+  -- Later hops carry Txn-Token; Reva derives the subject (the token's agent)
+  -- and the principal from it, so no subject or principal is sent. The first
+  -- call of a turn (no prior token) sends the User from the JWT.
   --
   -- transmission.role is the speaker Reva records for the turn. Earlier user
   -- requests are recalled only from hops with role=user, so the first call (the
@@ -1655,6 +1730,7 @@ function RevaRTG:access(conf)
     local reason = (decoded and decoded.context and decoded.context.reason)
                 or (decoded and decoded.reason)
                 or "authorization denied by policy"
+    local approval = approval_from_decision(decoded)
 
     -- Monitor mode: the decision was real and is logged, but the request is
     -- allowed through anyway. This is how a rollout starts - watch production
@@ -1668,10 +1744,34 @@ function RevaRTG:access(conf)
       kong.ctx.shared.reva_monitor_would_deny = true
     else
       -- No summarize/clear on deny; hop_ttl GC. Next turn mints a new TP.
-      return kong.response.exit(conf.deny_status, {
+      -- Wait-mode ask: surface the approval token on the response (header +
+      -- body) so the caller can get a person's approval and retry this same
+      -- request with X-Reva-Approval-Token. The body keeps deny_message so
+      -- existing callers still recognize a Blocked-by-Reva refusal.
+      local body = {
         message = conf.deny_message,
         reason  = reason,
-      })
+      }
+      local exit_headers = nil
+      if approval then
+        body.approval_required = true
+        body.approval_token    = approval.approval_token
+        body.token_id          = approval.token_id
+        body.expires_at        = approval.expires_at
+        body.action            = call.action
+        body.resource          = call.res_id
+        if approval.reason then
+          body.ask_reason = approval.reason
+        end
+        exit_headers = {
+          ["X-Reva-Approval-Token"]   = approval.approval_token,
+          ["X-Reva-Approval-Message"] = approval.reason or "",
+        }
+        kong.log.info("[reva-ai-runtime-authorization] approval required for ",
+                      call.action, " ", call.res_id,
+                      " token_id=", tostring(approval.token_id))
+      end
+      return kong.response.exit(conf.deny_status, body, exit_headers)
     end
   end
 
@@ -1685,9 +1785,19 @@ function RevaRTG:access(conf)
 
   local minted = decoded and decoded.token
   if type(minted) == "string" and minted ~= "" then
-    -- Forward under both header names so a caller can pass the next hop on either.
-    kong.service.request.set_header("X-Transaction-Token", minted)
+    -- Draft OAUTH transaction-tokens header (Txn-Token), plus legacy
+    -- X-REVA-TOKEN so AgentCore / older agents that only allowlist the alias
+    -- still see the token (same pair the AWS interceptor injects).
+    -- service.request: when this hop's upstream is an agent (A2A), the agent
+    -- process reads the token from inbound headers and reuses it outbound.
+    kong.service.request.set_header("Txn-Token", minted)
     kong.service.request.set_header("X-REVA-TOKEN", minted)
+    -- response: when this hop's upstream is the LLM/MCP (not an agent), the
+    -- calling agent only sees the HTTP response. Echo the token so it can
+    -- continue the chain (needed when the agent was reached without Kong,
+    -- e.g. local wait-mode direct A2A to billing).
+    kong.response.set_header("Txn-Token", minted)
+    kong.response.set_header("X-REVA-TOKEN", minted)
   else
     kong.log.warn("[reva-ai-runtime-authorization] token evaluation allow returned no transaction token for ",
                   call.action, " ", call.res_id)

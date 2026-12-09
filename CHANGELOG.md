@@ -1,5 +1,37 @@
 # Changelog
 
+## 2.3.2
+
+- Restores legacy transaction-token aliases to match the AWS AgentCore
+  interceptor and LiteLLM guardrail. Inbound fallback order is `Txn-Token`,
+  then `X-Transaction-Token`, then `X-REVA-TOKEN` / `X-Reva-Token`. On allow,
+  the minted token is set as both `Txn-Token` and `X-REVA-TOKEN` on the
+  upstream request and the HTTP response.
+- Installs from the packed rock, `kong-plugin-reva-ai-runtime-authorization-2.3.2-1.all.rock`.
+
+## 2.3.1
+
+- Wait-mode HITL responses also set `X-Reva-Approval-Message` to the
+  obligation ask reason (`ask_details`, string or `{ reason }`), alongside
+  `X-Reva-Approval-Token` and body `ask_reason`.
+- Installs from the packed rock, `kong-plugin-reva-ai-runtime-authorization-2.3.1-1.all.rock`.
+
+## 2.3.0
+
+- Wait-mode HITL: when Reva returns `decision: false` with an `approvable`
+  obligation that carries `hitl.approval_token`, the denial includes
+  `approval_required`, `approval_token`, `token_id`, `expires_at`, `action`,
+  and `resource` in the body and sets the response header
+  `X-Reva-Approval-Token` so the caller can approve and retry with that
+  header. An obligation without a token stays a plain deny.
+- Forwards inbound `X-Reva-Approval-Token` to Reva Trust Guardian on the
+  evaluation request, then clears it so the approval token is not sent
+  upstream. A wait-mode token is reusable until it expires.
+- Uses draft `Txn-Token` as the canonical transaction token (inbound, to Reva,
+  on the upstream request, and on the HTTP response). Legacy aliases were
+  dropped here; restored in 2.3.2 for AgentCore / older-agent compatibility.
+- Installs from the packed rock, `kong-plugin-reva-ai-runtime-authorization-2.3.0-1.all.rock`.
+
 ## 2.2.0
 
 - A later hop no longer needs the user's JWT. The first call of a turn names the

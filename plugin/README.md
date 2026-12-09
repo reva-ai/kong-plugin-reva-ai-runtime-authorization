@@ -48,7 +48,15 @@ On every request, in the `access` phase:
 5. **Enforce.** An allow decision proxies the request upstream with the
    `traceparent` attached. Anything else terminates it with `deny_status`
    (default `403`) and `deny_message`, unless `monitor_mode` is on, in which
-   case the would-be denial is logged and the request proxied anyway.
+   case the would-be denial is logged and the request proxied anyway. A
+   wait-mode `ask` (Reva `decision: false` with an `approvable` obligation
+   that carries `hitl.approval_token`) keeps that denial body and adds
+   `approval_required`, `approval_token`, `token_id`, `expires_at`, `action`
+   and `resource`, and sets response headers `X-Reva-Approval-Token` (the
+   same compact token) and `X-Reva-Approval-Message` (the obligation's ask
+   reason / `ask_details`), so the caller can get a person's approval and
+   retry the same request with that token header. An obligation without a
+   token is treated as a plain deny.
 
 6. **Report the turn.** When the first call of a turn completes, the policy
    reports the turn to Reva Trust Guardian, on a best-effort basis, so later
@@ -74,21 +82,24 @@ another agent.
 |---|---|---|
 | `Authorization: Bearer <JWT>` | on the first call of a turn | Names the user, through `jwt_user_claim`. Send the end user's token unchanged. Later hops do not need it. A first call without it is refused with `401`. |
 | `traceparent` | on every call | The W3C trace context. Its trace id makes separate calls one turn. The first service starts one per user message; every later call forwards it unchanged. If it is missing, the policy creates one and Reva cannot link the call to its turn. |
-| `X-Transaction-Token` | on every call after the first | Issued by Reva Trust Guardian on an allow and added by the policy to the upstream request. Forward it exactly as received. Its presence marks a later hop. |
+| `Txn-Token` | on every call after the first | Issued by Reva Trust Guardian on an allow and added by the policy to the upstream request (draft OAUTH transaction-tokens), together with legacy `X-REVA-TOKEN`. Forward it exactly as received. Its presence marks a later hop. Inbound also accepts legacy `X-Transaction-Token` and `X-REVA-TOKEN` / `X-Reva-Token`. |
+| `X-Reva-Approval-Token` | when retrying a wait-mode ask | Compact approval token from a prior ask refusal (also returned as this response header, and as `approval_token` in the body). The policy forwards it to Reva Trust Guardian and strips it before the upstream hop so the token is not passed on. A token is reusable until it expires. |
+| `X-Reva-Approval-Message` | (response only) | Obligation ask reason (`ask_details`) on a wait-mode deny, alongside body `ask_reason`. Not sent on the retry. |
 | the thread id, at the place `session_key` names (default: header `X-Reva-Session-Id`) | on the first call of a turn only | Groups the turns of one chat. Later hops do not need it. |
 
-A call with no `X-Transaction-Token` is the first call of a turn: the user comes
-from the JWT, and the thread id is read. A call that carries one is a later hop:
-Reva takes the agent and the user from the token, and no JWT or thread id is
-needed. An agent that drops the token therefore makes its next call look like a
-new first call: it is refused with `401` unless the call also carries the user's
+A call with no `Txn-Token` (and no legacy alias) is the first call of a turn:
+the user comes from the JWT, and the thread id is read. A call that carries one
+is a later hop: Reva takes the agent and the user from the token, and no JWT or
+thread id is needed.
+An agent that drops the token therefore makes its next call look like a new
+first call: it is refused with `401` unless the call also carries the user's
 JWT, and then it counts as a new first call by the user.
 
 The transaction token is short-lived; Reva sets the lifetime for your
 deployment. A service that waits too long between receiving a request and making
 its next call finds it expired, and Reva refuses the call. The response carries
-`authorization service unavailable` and the data plane log shows
-`X-Transaction-Token validation failed`.
+`authorization service unavailable` and the data plane log shows a transaction
+token validation failure.
 
 ## A2A requests
 
@@ -225,13 +236,13 @@ Custom Policy with `type` `installed`, sending only `schema.lua` as `schema`:
 
 ```sh
 luarocks make
-luarocks pack kong-plugin-reva-ai-runtime-authorization 2.2.0-1
+luarocks pack kong-plugin-reva-ai-runtime-authorization 2.3.2-1
 ```
 
 Then on each data plane node:
 
 ```sh
-luarocks install kong-plugin-reva-ai-runtime-authorization-2.2.0-1.all.rock
+luarocks install kong-plugin-reva-ai-runtime-authorization-2.3.2-1.all.rock
 ```
 
 and add `reva-ai-runtime-authorization` to the `plugins` directive in

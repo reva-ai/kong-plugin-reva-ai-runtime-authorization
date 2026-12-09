@@ -274,7 +274,7 @@ the streaming settings. {{site.konnect_short_name}} receives only the schema.
    Debian and Ubuntu, `apt-get install -y unzip`):
 
    ```sh
-   luarocks install kong-plugin-reva-ai-runtime-authorization-2.2.0-1.all.rock
+   luarocks install kong-plugin-reva-ai-runtime-authorization-2.3.2-1.all.rock
    ```
 
 1. Append `reva-ai-runtime-authorization` to the `plugins` field in
@@ -489,7 +489,7 @@ another agent. The **Send it** column says which calls each one belongs on.
 |---|---|---|
 | `Authorization: Bearer <JWT>` | on the first call of a turn | Names the user. The policy decodes it and reads the user from [`config.jwt_user_claim`](./reference/#schema--jwt-user-claim). Send the end user's token unchanged; a service token in its place attributes the call to the service. A first call without it is refused with `401`. Later hops need only the transaction token. |
 | `traceparent` | on every call | The W3C trace context. Its 32-character trace id is what makes separate calls one turn. The first service starts one for each user message, and every later call forwards it unchanged. If it is missing, the policy creates one, and Reva cannot link the call to its turn. |
-| `X-Transaction-Token` | on every call after the first | Reva issues it when it allows a call, and the policy adds it to the request it sends upstream. Forward it exactly as received: its presence marks a later hop, and a later hop needs no JWT. A call that carries none is treated as the first call of a turn, so an agent that drops it starts a new turn, and the call is refused with `401` if it carries no JWT either. |
+| `Txn-Token` | on every call after the first | Reva issues it when it allows a call, and the policy adds it (as `Txn-Token` and legacy `X-REVA-TOKEN`) to the request it sends upstream (draft OAUTH transaction-tokens). Forward it exactly as received: its presence marks a later hop, and a later hop needs no JWT. Inbound also accepts legacy `X-Transaction-Token` and `X-REVA-TOKEN` / `X-Reva-Token`. A call that carries none is treated as the first call of a turn, so an agent that drops it starts a new turn, and the call is refused with `401` if it carries no JWT either. |
 | the thread id, at the place [`config.session_key`](./reference/#schema--session-key) names (default: the header `X-Reva-Session-Id`) | on the first call of a turn | Groups the turns of one chat. Later hops do not need it. Without it the turn has no thread id, and Reva cannot join it to earlier turns of the chat. |
 
 For one turn, the calls carry:
@@ -500,10 +500,10 @@ user  ->  agent A     Authorization: Bearer <JWT>
                       X-Reva-Session-Id: <chat id>         (named by session_key)
 
 agent A  ->  agent B  traceparent: 00-<trace id>-<span id>-01   (the same trace id)
-                      X-Transaction-Token: <token>         (from the request A received)
+                      Txn-Token: <token>                   (from the request A received)
 
 agent B  ->  model    traceparent: 00-<trace id>-<span id>-01
-                      X-Transaction-Token: <token>         (from the request B received)
+                      Txn-Token: <token>                   (from the request B received)
 ```
 
 The thread id is read from whatever
@@ -521,8 +521,8 @@ A transaction token is short-lived, and Reva sets the lifetime for your
 deployment. A service that waits too long between receiving a request and making
 its next call, for example behind a slow model or a cold start, finds the token
 expired. Reva then refuses the call: the response carries `authorization service
-unavailable`, and the data plane log shows `X-Transaction-Token validation
-failed`. Keep the time between hops short rather than retrying with the same
+unavailable`, and the data plane log shows a transaction token validation
+failure. Keep the time between hops short rather than retrying with the same
 token.
 
 ## Identity
@@ -668,7 +668,7 @@ policy denial always produces one.
 
 **Symptoms:** the first calls of a turn are allowed, a later one is refused with
 `authorization service unavailable`, and the data plane log shows
-`no decision (RTG returned HTTP 401: ... X-Transaction-Token validation failed)`.
+`no decision (RTG returned HTTP 401: ... transaction token validation failed)`.
 
 **Possible solutions:**
 * The transaction token the service forwarded has expired. Reduce the time
@@ -723,7 +723,7 @@ plane log has no line from the policy.
 the Reva decision log.
 
 **Possible solutions:**
-* Confirm every service forwards `traceparent` and `X-Transaction-Token`
+* Confirm every service forwards `traceparent` and `Txn-Token`
   unchanged; see [What your application must forward](#what-your-application-must-forward).
 * Confirm the first call of every turn carries the chat's thread id, at the
   header or body field that [`config.session_key`](./reference/#schema--session-key)
