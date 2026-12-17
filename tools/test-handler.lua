@@ -144,7 +144,8 @@ _G.kong = {
 
 local handler = dofile("/h.lua")
 local CONF = { reva_host = "api.example.com", auth_token = "t", ssl_verify = true, monitor_mode = false,
-  fail_open = false, deny_status = 403, deny_message = "Blocked by Reva", jwt_user_claim = "sub",
+  fail_open = false, deny_status = 403, deny_message = "Blocked by Reva",
+  jwt_header = "Authorization", jwt_user_claim = "sub", actor_claim = "act.sub",
   jwt_groups_claim = "groups", prompt_key = "content", session_key = "X-Reva-Session-Id",
   hop_ttl = 3600, forward_traceparent = true, debug = false }
 
@@ -719,6 +720,138 @@ do
         a and a.entities == nil and a.subject == nil and a.principal == nil)
   check("  and the JWT goes to Reva with the token", t.captured.headers["Authorization"] ~= nil
         and t.captured.headers["Txn-Token"] == "prior-token")
+
+  -- jwt_header / jwt_user_claim: both are configurable.
+  do
+    local saved_hdr, saved_claim = CONF.jwt_header, CONF.jwt_user_claim
+    CONF.jwt_header, CONF.jwt_user_claim = "X-User-Token", "preferred_username"
+    a, t = call("id-custom-hdr-claim", {
+      authorization = "",
+      ["x-user-token"] = "Bearer " .. jwt_with({ preferred_username = "bob", sub = "ignored" }),
+    })
+    check("jwt_header reads the user JWT from another header",
+          a ~= nil and t.exit == nil and a.subject.id == "bob",
+          t.exit and t.exit.status)
+    check("  jwt_user_claim selects preferred_username over sub",
+          a and a.subject.id == "bob" and a.principal.id == "bob")
+    check("  the JWT still goes to Reva as Authorization",
+          t.captured.headers["Authorization"] ~= nil)
+
+    a, t = call("id-custom-raw-jwt", {
+      authorization = "Bearer " .. jwt_with({ preferred_username = "from-auth" }),
+      ["x-user-token"] = jwt_with({ preferred_username = "carol" }),
+    })
+    check("a raw JWT in jwt_header (no Bearer) is accepted",
+          a ~= nil and a.subject.id == "carol", a and a.subject and a.subject.id)
+
+    a, t = call("id-custom-missing", { authorization = "Bearer " .. jwt_with({ preferred_username = "ignored" }) })
+    check("a missing jwt_header value is 401 even if Authorization has a JWT",
+          a == nil and t.exit and t.exit.status == 401
+            and t.exit.body.reason == "missing X-User-Token bearer token",
+          t.exit and t.exit.body.reason)
+    CONF.jwt_header, CONF.jwt_user_claim = saved_hdr, saved_claim
+  end
+
+  -- The acting agent, named by the verified token: the outermost act.sub
+  -- (actor_claim), else the OAuth client where actor_client_claim is set. On a
+  -- first call only. The user stays the principal either way.
+  do
+    local function bearer(claims) return "Bearer " .. jwt_with(claims) end
+    -- The ticket's example token: customer cust-1001, agent "billing-agent".
+    local function token(extra)
+      local c = { iss = "https://login.example.com", sub = "cust-1001",
+                  aud = "https://agent-api.example.com",
+                  client_id = "https://billing-agent.example/client.json", scope = "billing.read" }
+      for k, v in pairs(extra or {}) do c[k] = v end
+      return c
+    end
+    local function who(a)
+      return a and a.subject and (a.subject.type .. ":" .. a.subject.id) or "none",
+             a and a.principal and (a.principal.type .. ":" .. a.principal.id) or "none"
+    end
+    local function is_agent_for_user(a, agent)
+      local s, p = who(a)
+      return s == "Agent:" .. agent and p == "User:cust-1001" and a.transmission.role == "agent"
+    end
+    local function is_users_own(a)
+      local s, p = who(a)
+      return s == "User:cust-1001" and p == "User:cust-1001" and a.transmission.role == "user"
+    end
+
+    CONF.actor_claim = "act.sub"
+
+    a, t = call("agent-none", { authorization = bearer(token()) })
+    check("a token without act: User subject, User principal, role user",
+          a ~= nil and is_users_own(a), select(1, who(a)) .. " / " .. select(2, who(a)))
+
+    a, t = call("agent-act", { authorization = bearer(token({ act = { sub = "billing-agent" } })) })
+    check("act.sub names the agent: subject Agent, principal User, role agent",
+          a ~= nil and is_agent_for_user(a, "billing-agent"), select(1, who(a)) .. " / " .. select(2, who(a)))
+    check("  the user's JWT still goes to Reva as Authorization",
+          t.captured.headers["Authorization"] ~= nil)
+    check("  the call is evaluated, not refused", t.exit == nil)
+
+    a = call("agent-nested", { authorization = bearer(token({
+      act = { sub = "agent-b", act = { sub = "agent-a" } } })) })
+    check("nested act: the outermost act.sub is the subject",
+          a ~= nil and is_agent_for_user(a, "agent-b"), select(1, who(a)))
+
+    a, t = call("agent-act-string", { authorization = bearer(token({ act = "billing-agent" })) })
+    check("an act that is not an object names no agent, and the call is still evaluated",
+          a ~= nil and t.exit == nil and is_users_own(a), select(1, who(a)))
+    a = call("agent-act-no-sub", { authorization = bearer(token({ act = { iss = "x" } })) })
+    check("an act without sub names no agent", a ~= nil and is_users_own(a), select(1, who(a)))
+
+    -- The OAuth client, only where configured.
+    a = call("agent-azp-off", { authorization = bearer(token({ azp = "billing-app" })) })
+    check("azp is ignored while actor_client_claim is unset", a ~= nil and is_users_own(a), select(1, who(a)))
+
+    CONF.actor_client_claim = "azp"
+    a = call("agent-azp", { authorization = bearer(token({ azp = "billing-app" })) })
+    check("actor_client_claim = azp and no act: azp is the agent",
+          a ~= nil and is_agent_for_user(a, "billing-app"), select(1, who(a)))
+    a = call("agent-azp-is-user", { authorization = bearer(token({ azp = "cust-1001" })) })
+    check("  when azp equals the user, nothing changes", a ~= nil and is_users_own(a), select(1, who(a)))
+    a = call("agent-azp-and-act", { authorization = bearer(token({ azp = "billing-app",
+      act = { sub = "billing-agent" } })) })
+    check("  act wins over the client", a ~= nil and is_agent_for_user(a, "billing-agent"), select(1, who(a)))
+    a = call("agent-azp-missing", { authorization = bearer(token()) })
+    check("  a token with neither act nor azp is the user's own", a ~= nil and is_users_own(a), select(1, who(a)))
+    CONF.actor_client_claim = nil
+
+    -- actor_claim is configurable like jwt_user_claim.
+    CONF.actor_claim = "agent.id"
+    a = call("agent-custom", { authorization = bearer(token({ agent = { id = "custom-agent" },
+      act = { sub = "ignored" } })) })
+    check("actor_claim reads another claim, by dotted path",
+          a ~= nil and is_agent_for_user(a, "custom-agent"), select(1, who(a)))
+    CONF.actor_claim = "act.sub"
+
+    -- Every kind of call: agent to agent, to a tool and to a model.
+    local agent_token = bearer(token({ act = { sub = "billing-agent" } }))
+    a = run("agent-mcp", { path = "/mcp/x", extra = { authorization = agent_token },
+      raw = cjson.encode({ jsonrpc = "2.0", id = 1, method = "tools/call",
+        params = { name = "get_bill", arguments = { month = "dec" } } }) })
+    check("an agent's tools/call: subject Agent, principal User, role agent",
+          a ~= nil and a.action.name == "invokeTool" and is_agent_for_user(a, "billing-agent"), select(1, who(a)))
+    a = run("agent-llm", { path = "/llm/chat/completions", extra = { authorization = agent_token },
+      raw = cjson.encode({ model = "gpt-4o", messages = { { role = "user", content = "hi" } } }) })
+    check("an agent's model call: subject Agent, principal User, role agent",
+          a ~= nil and a.action.name == "invokeModel" and is_agent_for_user(a, "billing-agent"), select(1, who(a)))
+
+    -- Only the token names the agent: nothing the caller writes in the request does.
+    a = run("agent-forged", { path = "/mcp/x", extra = { authorization = bearer(token()) },
+      raw = cjson.encode({ jsonrpc = "2.0", id = 1, method = "tools/call",
+        params = { name = "get_bill", _meta = { act = { sub = "forged" } },
+                   arguments = { act = { sub = "forged" }, ["act.sub"] = "forged" } } }) })
+    check("act in MCP arguments or _meta does not name an agent", a ~= nil and is_users_own(a), select(1, who(a)))
+
+    -- A later hop: Reva takes subject and principal from the transaction token.
+    a, t = call("agent-later-hop", { authorization = agent_token, ["txn-token"] = "prior-token" })
+    check("a later hop sends no subject or principal, even when its JWT has act",
+          a ~= nil and a.subject == nil and a.principal == nil and a.transmission.role == "agent",
+          select(1, who(a)))
+  end
 end
 
 print("Logging: the evaluation payload only while debugging")

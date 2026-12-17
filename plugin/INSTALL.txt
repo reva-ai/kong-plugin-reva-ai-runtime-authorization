@@ -51,7 +51,7 @@ it.
 
 Option B — LuaRocks, from the packed rock, then enable it in kong.conf:
 
-    luarocks install kong-plugin-reva-ai-runtime-authorization-2.3.2-1.all.rock
+    luarocks install kong-plugin-reva-ai-runtime-authorization-2.4.0-1.all.rock
 
     plugins = bundled,reva-ai-runtime-authorization
 
@@ -114,9 +114,9 @@ MCP endpoints stream over SSE and additionally need:
 5. WHAT YOUR APPLICATION MUST FORWARD
 -------------------------------------
 
-The policy joins the hops of one turn only if every service in the chain passes
-on what it received. Each agent must send these headers, spelled as shown, on
-the calls it makes through the gateway: to a model, an MCP server or another
+The policy joins the hops of one turn only if every service in the chain sends
+what it received. Each agent must send these headers, spelled as shown, on
+every call it makes through the gateway: to a model, an MCP server or another
 agent.
 
     Authorization: Bearer <JWT>   on the first call of a turn. The end user's
@@ -128,8 +128,12 @@ agent.
                                   link a call to its turn.
     Txn-Token                     on every call after the first. Issued by Reva
                                   Trust Guardian and added by the policy to the
-                                  upstream request. Forward it exactly as
-                                  received. Its presence marks a later hop.
+                                  upstream request, so each service receives a
+                                  token issued for it. Send the token you
+                                  received on the request you are handling,
+                                  exactly as received, on every call you make
+                                  while handling it. Its presence marks a later
+                                  hop.
     the thread id                 on the first call of a turn, at the place
                                   session_key names (default: the header
                                   X-Reva-Session-Id).
@@ -139,9 +143,21 @@ from the JWT, and the thread id is read. A call that carries one is a later hop:
 Reva takes the agent and the user from the token, and no JWT or thread id is
 needed. A call with neither a JWT nor a token is refused with 401.
 
-The transaction token is short-lived. A call made after it has expired is
-refused with "authorization service unavailable", and the data plane log shows
-a transaction token validation failure.
+Which token to send: an agent that receives token A and then calls a model, a
+tool and another agent sends token A on all three calls. The policy issues a
+new token for the other agent and adds it to the request that carries the
+call, so that agent sends its own token on its calls. The policy also returns
+a token on the response of an allowed call (the Txn-Token and X-REVA-TOKEN
+response headers). That token is issued for the service that was called, not
+for the caller. Do not read it from a response and do not send it on the next
+call: Reva takes the calling agent from the token, so it would record the
+called service as the caller.
+
+The transaction token is short-lived. A service sends the same token on every
+call it makes while handling a request, so the lifetime has to cover that
+whole time. A call made after the token has expired is refused with
+"authorization service unavailable", and the data plane log shows a
+transaction token validation failure.
 
 
 6. VERIFY
