@@ -31,9 +31,13 @@ On every request, in the `access` phase:
    untouched.
 
 2. **Resolve identity.** On the first call of a turn the user comes from the JWT
-   claim named by `jwt_user_claim` (default `sub`). On a later hop Reva takes
-   the agent and the user from the transaction token the call carries, and the
-   call needs no JWT. A call that carries neither is refused with `401`.
+   in `jwt_header` (default `Authorization`), claim named by `jwt_user_claim`
+   (default `sub`). If the same JWT names an agent acting for the user, at
+   `actor_claim` (default `act.sub`), the call is the agent's: the agent is the
+   subject and the user the principal. On a later hop Reva takes the agent and the user from the
+   transaction token the call carries, and the call needs no JWT. The agent is
+   the service the token was issued for, so a service must send the token it
+   received. A call that carries neither is refused with `401`.
 
 3. **Correlate the turn.** The inbound `traceparent` is reused, or created when
    absent, and forwarded upstream. Its trace id ties the hops of one turn
@@ -43,7 +47,7 @@ On every request, in the `access` phase:
 4. **Evaluate.** The policy sends the call to Reva Trust Guardian on `reva_host`,
    with the name/value pairs it reads from the request body (see
    [Context variables](#context-variables)), and waits for a decision. An allow
-   returns a transaction token.
+   returns a transaction token, issued for the service being called.
 
 5. **Enforce.** An allow decision proxies the request upstream with the
    `traceparent` attached. Anything else terminates it with `deny_status`
@@ -73,16 +77,16 @@ the MCP server in Reva with the same base URL as its Service.
 
 ## What your application must forward
 
-The policy joins the hops of one turn only if every service in the chain passes
-on what it received. Each agent must send these headers, spelled as shown, on
+The policy joins the hops of one turn only if every service in the chain sends
+what it received. Each agent must send these headers, spelled as shown, on
 every call it makes through the gateway: to a model, to an MCP server and to
 another agent.
 
 | Header | Send it | What it does |
 |---|---|---|
-| `Authorization: Bearer <JWT>` | on the first call of a turn | Names the user, through `jwt_user_claim`. Send the end user's token unchanged. Later hops do not need it. A first call without it is refused with `401`. |
+| the user's JWT, in the header `jwt_header` names (default `Authorization: Bearer <JWT>`) | on the first call of a turn | Names the user, through `jwt_user_claim`, and the agent acting for them when it carries one, through `actor_claim`. Send the end user's token unchanged. Later hops do not need it. A first call without it is refused with `401`. |
 | `traceparent` | on every call | The W3C trace context. Its trace id makes separate calls one turn. The first service starts one per user message; every later call forwards it unchanged. If it is missing, the policy creates one and Reva cannot link the call to its turn. |
-| `Txn-Token` | on every call after the first | Issued by Reva Trust Guardian on an allow and added by the policy to the upstream request (draft OAUTH transaction-tokens), together with legacy `X-REVA-TOKEN`. Forward it exactly as received. Its presence marks a later hop. Inbound also accepts legacy `X-Transaction-Token` and `X-REVA-TOKEN` / `X-Reva-Token`. |
+| `Txn-Token` | on every call after the first | Issued by Reva Trust Guardian on an allow and added by the policy to the upstream request (draft OAUTH transaction-tokens), together with legacy `X-REVA-TOKEN`, so each service receives a token issued for it. Send the token you received on the request you are handling, exactly as received, on every call you make while handling it, however many calls that is. Its presence marks a later hop. Inbound also accepts legacy `X-Transaction-Token` and `X-REVA-TOKEN` / `X-Reva-Token`. |
 | `X-Reva-Approval-Token` | when retrying a wait-mode ask | Compact approval token from a prior ask refusal (also returned as this response header, and as `approval_token` in the body). The policy forwards it to Reva Trust Guardian and strips it before the upstream hop so the token is not passed on. A token is reusable until it expires. |
 | `X-Reva-Approval-Message` | (response only) | Obligation ask reason (`ask_details`) on a wait-mode deny, alongside body `ask_reason`. Not sent on the retry. |
 | the thread id, at the place `session_key` names (default: header `X-Reva-Session-Id`) | on the first call of a turn only | Groups the turns of one chat. Later hops do not need it. |
@@ -95,9 +99,28 @@ An agent that drops the token therefore makes its next call look like a new
 first call: it is refused with `401` unless the call also carries the user's
 JWT, and then it counts as a new first call by the user.
 
+### Which token to send
+
+A service sends the transaction token that arrived on the request it is
+handling, and it sends that same token on every call it makes while handling
+that request. For example, agent A receives token A, then calls a model, a tool
+and agent B. All three calls carry token A. The policy issues token B for
+agent B and adds it to the request that carries A's call to B, so agent B sends
+token B on its own calls. Agent A never sends token B.
+
+The policy also returns a token to the caller, as the `Txn-Token` and
+`X-REVA-TOKEN` response headers of an allowed call. That token is not for the
+caller: it is issued for the service the call went to, such as the model or the
+tool. Don't read it from a response and don't send it on the next call. Reva
+takes the calling agent from the token, so a token issued for the model makes
+the next call look as if the model made it. The decision log then records the
+model as the caller, and the trace shows the hops as unconnected.
+
 The transaction token is short-lived; Reva sets the lifetime for your
-deployment. A service that waits too long between receiving a request and making
-its next call finds it expired, and Reva refuses the call. The response carries
+deployment. A service sends the same token on every call it makes while handling
+a request, so the lifetime has to cover that whole time, not each call. A service
+that takes too long between receiving a request and making a call finds the
+token expired, and Reva refuses the call. The response carries
 `authorization service unavailable` and the data plane log shows a transaction
 token validation failure.
 
@@ -192,8 +215,11 @@ in the policy form.
 
 | Field | Default | Description |
 |---|---|---|
+| `jwt_header` | `Authorization` | Request header that carries the user's JWT, with or without a `Bearer` prefix. Change it when that header holds a gateway key rather than the end-user JWT. |
 | `jwt_user_claim` | `sub` | JWT claim read from the bearer token to identify the user. Common values are `sub`, `preferred_username` and `cognito:username`. |
 | `jwt_groups_claim` | `groups` | JWT claim holding the user's group memberships, sent to Reva Trust Guardian as groups a policy can match. Use `roles` for RBAC tokens, `realm_access.roles` for Keycloak, or `cognito:groups` for Cognito. |
+| `actor_claim` | `act.sub` | JWT claim that names the agent acting for the user, as a dotted path. Default `act.sub`, the current actor in an OAuth token exchange token. When the token names an agent, the first call is evaluated as that agent acting for the user. |
+| `actor_client_claim` | unset | JWT claim holding the OAuth client, such as `azp` or `client_id`, used to name the agent when the token has no `act`. Leave it unset unless every caller on the route is an agent: a person's own app has a client too. |
 
 **Payload**
 
@@ -236,13 +262,13 @@ Custom Policy with `type` `installed`, sending only `schema.lua` as `schema`:
 
 ```sh
 luarocks make
-luarocks pack kong-plugin-reva-ai-runtime-authorization 2.3.2-1
+luarocks pack kong-plugin-reva-ai-runtime-authorization 2.4.0-1
 ```
 
 Then on each data plane node:
 
 ```sh
-luarocks install kong-plugin-reva-ai-runtime-authorization-2.3.2-1.all.rock
+luarocks install kong-plugin-reva-ai-runtime-authorization-2.4.0-1.all.rock
 ```
 
 and add `reva-ai-runtime-authorization` to the `plugins` directive in

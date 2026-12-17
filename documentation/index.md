@@ -91,7 +91,7 @@ sequenceDiagram
     G->>R: Evaluate the call
     R-->>G: Allow, with a transaction token
     G->>A: Forward the message and the transaction token
-    A->>G: Call another agent, an MCP tool or a model, with the transaction token
+    A->>G: Call another agent, an MCP tool or a model, with the token A received (the same token on every call)
     G->>R: Evaluate the call
     alt Allowed
         R-->>G: Allow, with a new transaction token
@@ -108,8 +108,8 @@ sequenceDiagram
 {% endmermaid %}
 <!--vale on-->
 
-The user's JWT starts the turn. Every later call carries the transaction token
-that Reva issued, and needs no JWT. See
+The user's JWT starts the turn. After that, each service uses the transaction
+token it received on every call it makes, and those calls need no JWT. See
 [What your application must forward](#what-your-application-must-forward).
 
 1. **Classify.** The policy reads the request body and decides whether the call
@@ -123,7 +123,8 @@ that Reva issued, and needs no JWT. See
 1. **Evaluate.** The policy sends the call to the Reva Trust Guardian and waits
    for a decision.
 1. **Enforce.** On an allow, the policy forwards the request upstream with a new
-   transaction token and the `traceparent`. On a denial it returns `deny_status`
+   transaction token, issued for the service it calls, and the `traceparent`. On a
+   denial it returns `deny_status`
    and the reason, and the upstream is never contacted. See
    [Monitoring vs enforcing](#monitoring-vs-enforcing).
 1. **Report.** When the first call of a turn completes, the policy reports the
@@ -274,7 +275,7 @@ the streaming settings. {{site.konnect_short_name}} receives only the schema.
    Debian and Ubuntu, `apt-get install -y unzip`):
 
    ```sh
-   luarocks install kong-plugin-reva-ai-runtime-authorization-2.3.2-1.all.rock
+   luarocks install kong-plugin-reva-ai-runtime-authorization-2.4.0-1.all.rock
    ```
 
 1. Append `reva-ai-runtime-authorization` to the `plugins` field in
@@ -481,30 +482,55 @@ still uses it.
 ## What your application must forward
 
 The policy can join the hops of one turn only if every service in the chain
-passes on what it received. Each agent sends these headers, spelled as shown, on
-the calls it makes through the gateway: to a model, to an MCP server and to
+sends what it received. Each agent sends these headers, spelled as shown, on
+every call it makes through the gateway: to a model, to an MCP server and to
 another agent. The **Send it** column says which calls each one belongs on.
 
 | Header | Send it | What it does |
 |---|---|---|
-| `Authorization: Bearer <JWT>` | on the first call of a turn | Names the user. The policy decodes it and reads the user from [`config.jwt_user_claim`](./reference/#schema--jwt-user-claim). Send the end user's token unchanged; a service token in its place attributes the call to the service. A first call without it is refused with `401`. Later hops need only the transaction token. |
+| the user's JWT, in the header [`config.jwt_header`](./reference/#schema--jwt-header) names (default `Authorization: Bearer <JWT>`) | on the first call of a turn | Names the user. The policy decodes it and reads the user from [`config.jwt_user_claim`](./reference/#schema--jwt-user-claim). Send the end user's token unchanged; a service token in its place attributes the call to the service. A first call without it is refused with `401`. Later hops need only the transaction token. If the token also names an agent acting for the user, the call is evaluated as that agent's (see [Identity](#identity)). |
 | `traceparent` | on every call | The W3C trace context. Its 32-character trace id is what makes separate calls one turn. The first service starts one for each user message, and every later call forwards it unchanged. If it is missing, the policy creates one, and Reva cannot link the call to its turn. |
-| `Txn-Token` | on every call after the first | Reva issues it when it allows a call, and the policy adds it (as `Txn-Token` and legacy `X-REVA-TOKEN`) to the request it sends upstream (draft OAUTH transaction-tokens). Forward it exactly as received: its presence marks a later hop, and a later hop needs no JWT. Inbound also accepts legacy `X-Transaction-Token` and `X-REVA-TOKEN` / `X-Reva-Token`. A call that carries none is treated as the first call of a turn, so an agent that drops it starts a new turn, and the call is refused with `401` if it carries no JWT either. |
+| `Txn-Token` | on every call after the first | Reva issues it when it allows a call, and the policy adds it (as `Txn-Token` and legacy `X-REVA-TOKEN`) to the request it sends upstream (draft OAUTH transaction-tokens), so each service receives a token issued for it. Send the token you received on the request you are handling, exactly as received, on every call you make while handling it, however many calls that is (see [Which token to send](#which-token-to-send)). Its presence marks a later hop, and a later hop needs no JWT. Inbound also accepts legacy `X-Transaction-Token` and `X-REVA-TOKEN` / `X-Reva-Token`. A call that carries none is treated as the first call of a turn, so an agent that drops it starts a new turn, and the call is refused with `401` if it carries no JWT either. |
 | the thread id, at the place [`config.session_key`](./reference/#schema--session-key) names (default: the header `X-Reva-Session-Id`) | on the first call of a turn | Groups the turns of one chat. Later hops do not need it. Without it the turn has no thread id, and Reva cannot join it to earlier turns of the chat. |
 
-For one turn, the calls carry:
+For one turn, in which agent A calls a model, a tool and agent B, and agent B
+calls a model, the calls carry:
 
 ```
 user  ->  agent A     Authorization: Bearer <JWT>
                       traceparent: 00-<trace id>-<span id>-01
                       X-Reva-Session-Id: <chat id>         (named by session_key)
 
-agent A  ->  agent B  traceparent: 00-<trace id>-<span id>-01   (the same trace id)
-                      Txn-Token: <token>                   (from the request A received)
+agent A  ->  model    traceparent: 00-<trace id>-<span id>-01   (the same trace id)
+                      Txn-Token: <token A>                 (from the request A received)
+
+agent A  ->  tool     traceparent: 00-<trace id>-<span id>-01
+                      Txn-Token: <token A>                 (the same token again)
+
+agent A  ->  agent B  traceparent: 00-<trace id>-<span id>-01
+                      Txn-Token: <token A>                 (the same token again)
 
 agent B  ->  model    traceparent: 00-<trace id>-<span id>-01
-                      Txn-Token: <token>                   (from the request B received)
+                      Txn-Token: <token B>                 (from the request B received)
 ```
+
+Agent A never sends token B. The policy issues it for agent B and adds it to the
+request that carries A's call to B.
+
+### Which token to send
+
+A service sends the transaction token that arrived on the request it is
+handling, and it sends that same token on every call it makes while handling
+that request: a model call, then a tool call, then a call to another agent, in
+any order and in any number.
+
+The policy also returns a token to the caller, as the `Txn-Token` and
+`X-REVA-TOKEN` response headers of an allowed call. That token is not for the
+caller. It is issued for the service the call went to, such as the model or the
+tool. Don't read it from a response, and don't send it on the next call. Reva
+takes the calling agent from the token, so a token issued for the model makes
+the next call look as if the model made it: the decision log records the model
+as the caller, and the trace shows the hops as unconnected.
 
 The thread id is read from whatever
 [`config.session_key`](./reference/#schema--session-key) names: a header of
@@ -518,18 +544,21 @@ application doesn't send earlier turns. It only forwards the headers.
 ### Token lifetime
 
 A transaction token is short-lived, and Reva sets the lifetime for your
-deployment. A service that waits too long between receiving a request and making
-its next call, for example behind a slow model or a cold start, finds the token
-expired. Reva then refuses the call: the response carries `authorization service
-unavailable`, and the data plane log shows a transaction token validation
-failure. Keep the time between hops short rather than retrying with the same
-token.
+deployment. A service sends the same token on every call it makes while handling
+a request, so the lifetime has to cover that whole time, not each call. A service
+that takes too long between receiving a request and making a call, for example
+behind a slow model or a cold start, finds the token expired. Reva then refuses
+the call: the response carries `authorization service unavailable`, and the data
+plane log shows a transaction token validation failure. Keep the time a service
+spends on a request short. Sending the expired token again doesn't help.
 
 ## Identity
 
 On the first call of a turn, the human principal is taken from the inbound
-`Authorization: Bearer` JWT. The policy decodes the payload (it does not verify
-the signature, so authenticate callers before their requests reach it) and reads
+user JWT in [`config.jwt_header`](./reference/#schema--jwt-header) (default
+`Authorization`, with or without a `Bearer` prefix). The policy decodes the
+payload (it does not verify the signature, so authenticate callers before their
+requests reach it) and reads
 [`config.jwt_user_claim`](./reference/#schema--jwt-user-claim) (default `sub`).
 Nested claims use a dotted path (`user.id`); Cognito-style keys such as
 `cognito:username` are a single claim name.
@@ -541,8 +570,36 @@ in `Finance` may invoke this agent* — which is what makes a policy store scale
 past naming individuals. Cognito-style arrays such as `cognito:groups` work
 as-is; a token without the claim simply sends no groups.
 
+When an agent calls for the user, the same token names both: the user in `sub`
+and the agent in `act` (OAuth token exchange, RFC 8693). If
+[`config.actor_claim`](./reference/#schema--actor-claim) (default `act.sub`) has
+a value, the policy sends that agent as the subject of the first call and the
+user as its principal, and records the call as the agent's rather than the
+user's. A token with `"sub": "cust-1001"` and `"act": { "sub": "billing-agent" }`
+is evaluated as the agent `billing-agent` acting for the user `cust-1001`, so a
+Reva policy can treat a customer and that customer's agent differently. When
+`act` is nested, the outermost one is used: it is the current actor, and the
+ones inside it are prior actors. A token that names no agent is unchanged: the
+user is both subject and principal.
+
+If your sign-in names the agent only by its OAuth client, set
+[`config.actor_client_claim`](./reference/#schema--actor-client-claim) to `azp`
+or `client_id`. Its value then names the agent when the token has no `act`,
+unless it equals the user. Set it only on a route whose callers are all agents:
+a person's own app has an OAuth client too, and every call from it would be
+taken for an agent's.
+
+The policy reads the agent from the token and nowhere else, so nothing in the
+request body can name one. It does not verify who the agent is: your sign-in does
+when it issues the token, before the request reaches the policy. Register the
+agent in Reva under the id the token carries, so a Reva policy can match it.
+Only a first call is read this way; on a later hop Reva takes the agent from the
+transaction token.
+
 A later hop carries the transaction token that Reva issued, and Reva takes the
-calling agent and the user from it, so a later hop needs no JWT. A call needs one
+calling agent and the user from it, so a later hop needs no JWT. The calling
+agent is the service the token was issued for, so a service has to send the
+token it received, not one issued for another service. A call needs one
 or the other. A first call with no usable JWT (missing, unreadable, or an empty
 claim) and no transaction token is refused with `401` before the Reva Trust
 Guardian is called.
@@ -617,8 +674,8 @@ naming the specific case:
 | `deny_status` | `authorization denied by policy`, or the reason Reva returned | Reva evaluated the call and refused it |
 | `deny_status` | `authorization service unavailable` | Reva Trust Guardian could not be reached, or gave no decision |
 | `deny_status` | `could not build authorization request` | The policy could not encode the evaluation request |
-| `401` | `missing Authorization bearer token` | No bearer token was presented, and the call carried no transaction token |
-| `401` | `Authorization bearer token is not a JWT` | A bearer was presented but could not be decoded as a JWT, and the call carried no transaction token |
+| `401` | `missing <jwt_header> bearer token` | No bearer token was presented in [`config.jwt_header`](./reference/#schema--jwt-header) (default `Authorization`), and the call carried no transaction token |
+| `401` | `<jwt_header> bearer token is not a JWT` | A bearer was presented but could not be decoded as a JWT, and the call carried no transaction token |
 | `401` | `jwt claim '<claim>' is empty` | The JWT decoded, but [`config.jwt_user_claim`](./reference/#schema--jwt-user-claim) held no value, and the call carried no transaction token |
 | `401` | `missing user identity` | No user could be resolved for any other reason |
 
@@ -671,11 +728,23 @@ policy denial always produces one.
 `no decision (RTG returned HTTP 401: ... transaction token validation failed)`.
 
 **Possible solutions:**
-* The transaction token the service forwarded has expired. Reduce the time
-  between hops, for example by keeping slow services warm; see
+* The transaction token the service sent has expired. Reduce the time the service
+  spends on a request, for example by keeping slow services warm; see
   [Token lifetime](#token-lifetime).
-* Confirm the service forwards the token it was handed on this request, not one
-  it kept from an earlier request.
+* Confirm the service sends the token it was handed on this request, not one it
+  kept from an earlier request or read from a response.
+
+### A call is recorded under the wrong agent
+
+**Symptoms:** in the Reva decision log, a call shows the wrong caller, for
+example a model as the caller of a tool, or the hops of a turn show as
+unconnected nodes in the trace.
+
+**Possible solutions:**
+* Confirm the service sends the transaction token it received on its own
+  request on every call it makes, and nothing else. A token read from a response
+  is issued for the service that was called, not for the caller; see
+  [Which token to send](#which-token-to-send).
 
 ### A node serves no routes or keeps an old configuration
 
@@ -723,8 +792,9 @@ plane log has no line from the policy.
 the Reva decision log.
 
 **Possible solutions:**
-* Confirm every service forwards `traceparent` and `Txn-Token`
-  unchanged; see [What your application must forward](#what-your-application-must-forward).
+* Confirm every service sends `traceparent` and the `Txn-Token` it received,
+  unchanged, on every call; see
+  [What your application must forward](#what-your-application-must-forward).
 * Confirm the first call of every turn carries the chat's thread id, at the
   header or body field that [`config.session_key`](./reference/#schema--session-key)
   names. Later hops do not need it.

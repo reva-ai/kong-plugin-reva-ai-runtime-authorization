@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.4.0
+
+- Names the agent acting for the user on the first call of a turn. When the
+  user's JWT has a value at `actor_claim` (default `act.sub`, the current actor
+  of an OAuth token exchange token; with nested `act` it is the outermost), the
+  policy sends that agent as the subject (type `Agent`) and the user as the
+  principal, and records the call as the agent's (`transmission.role` `agent`)
+  rather than the user's, so a Reva policy can treat a user and the user's agent
+  differently. A token that names no agent is evaluated as before: the user is
+  both subject and principal. A later hop is unchanged.
+- Adds `actor_client_claim` (unset by default). When set, for example to `azp` or
+  `client_id`, its value names the agent when the token has no `act`, unless it
+  equals the user. Set it only on a route whose callers are all agents.
+- The agent is read from the verified token only, never from the request body.
+- Installs from the packed rock, `kong-plugin-reva-ai-runtime-authorization-2.4.0-1.all.rock`.
+
+## 2.3.3
+
+- Adds `jwt_header` (default `Authorization`) so the user's JWT can be read
+  from a different request header, matching LiteLLM's `REVA_USER_JWT_HEADER`.
+  The value may omit the `Bearer` prefix. `jwt_user_claim` was already
+  configurable for the claim name (default `sub`).
+- Installs from the packed rock, `kong-plugin-reva-ai-runtime-authorization-2.3.3-1.all.rock`.
+
 ## 2.3.2
 
 - Restores legacy transaction-token aliases to match the AWS AgentCore

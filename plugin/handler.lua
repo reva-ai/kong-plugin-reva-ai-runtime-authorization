@@ -10,8 +10,10 @@
 -- X-REVA-TOKEN (legacy alias, same as the AWS interceptor).
 -- When an earlier hop's token is present,
 -- no subject or principal is sent, because Reva takes them from the token. The
--- first call of a turn sends the user from the JWT. Authorization is the
--- caller's user JWT; X-API-Token is the gateway credential.
+-- first call of a turn sends the user from the JWT (header conf.jwt_header,
+-- claim conf.jwt_user_claim). When that JWT also names an agent acting for the
+-- user (conf.actor_claim), the agent is the subject and the user the principal.
+-- X-API-Token is the gateway credential.
 -- response: only the first call of a turn reads the buffered upstream body and
 -- reports the turn to Reva when that request completes, i.e. when the turn's
 -- answer returns to the caller. Later hops do not report. (No body_filter:
@@ -79,7 +81,7 @@ local RevaRTG = {
   -- transformer plugins (request-transformer 801) so we evaluate the request
   -- as the client actually sent it.
   PRIORITY = 1000,
-  VERSION  = "2.3.2",
+  VERSION  = "2.4.0",
 }
 
 
@@ -258,13 +260,30 @@ local function jwt_payload(token)
 end
 
 
-local function bearer_token()
-  local h = kong.request.get_header("authorization") or ""
-  local token = h:match("^[Bb]earer%s+(.+)$")
-  if not token then
+-- Header that carries the caller's user JWT (conf.jwt_header, default
+-- Authorization). Empty or missing config falls back to Authorization.
+local function jwt_header_name(conf)
+  local name = conf and conf.jwt_header
+  if type(name) ~= "string" or name == "" then
+    return "Authorization"
+  end
+  return name
+end
+
+
+-- User JWT from conf.jwt_header. An optional Bearer prefix is stripped, matching
+-- LiteLLM's REVA_USER_JWT_HEADER behavior so a raw JWT in a custom header works.
+local function bearer_token(conf)
+  local h = kong.request.get_header(jwt_header_name(conf)) or ""
+  h = h:gsub("^%s+", ""):gsub("%s+$", "")
+  if h == "" then
     return nil
   end
-  return token:gsub("^%s+", ""):gsub("%s+$", "")
+  local token = h:match("^[Bb]earer%s+(.+)$")
+  if token then
+    return token:gsub("^%s+", ""):gsub("%s+$", "")
+  end
+  return h
 end
 
 
@@ -314,23 +333,47 @@ end
 
 
 -- User id for subject/principal, plus the user's groups if the token carries
--- them (conf.jwt_groups_claim). A three-segment Bearer value is treated as a
--- JWT; the configured user claim is required. No fallback: user identity
--- comes only from the JWT.
+-- them (conf.jwt_groups_claim). The JWT is read from conf.jwt_header (default
+-- Authorization). A three-segment value is treated as a JWT; the configured
+-- user claim is required. No fallback: user identity comes only from the JWT.
 local function resolve_user(conf)
-  local token = bearer_token()
+  local hdr = jwt_header_name(conf)
+  local token = bearer_token(conf)
   if not token then
-    return "", "missing Authorization bearer token"
+    return "", "missing " .. hdr .. " bearer token"
   end
   local payload = jwt_payload(token)
   if not payload then
-    return "", "Authorization bearer token is not a JWT"
+    return "", hdr .. " bearer token is not a JWT"
   end
   local id = claim_value(payload, conf.jwt_user_claim or "sub")
   if not id then
     return "", "jwt claim '" .. tostring(conf.jwt_user_claim or "sub") .. "' is empty"
   end
   return id, nil, claim_array(payload, conf.jwt_groups_claim)
+end
+
+
+-- The agent acting for the user on a first call, as the JWT names it, or nil
+-- when it names none (the call is then the user's own). The agent is the value
+-- at conf.actor_claim (default act.sub). RFC 8693 puts the current actor
+-- outermost and prior actors nested inside it, so the dotted path reads the
+-- current one. With no act, conf.actor_client_claim (for example azp), when
+-- set, names the agent, unless the client is the user. Set it only on routes
+-- whose callers are all agents: a person's own app has a client too.
+-- Only the token is read, so nothing the caller writes in the request can name
+-- an agent.
+local function resolve_agent(conf, user)
+  local payload = jwt_payload(bearer_token(conf))
+  local agent = claim_value(payload, conf.actor_claim or "act.sub")
+  if agent then
+    return agent
+  end
+  agent = claim_value(payload, conf.actor_client_claim)
+  if agent and agent ~= user then
+    return agent
+  end
+  return nil
 end
 
 
@@ -1591,14 +1634,21 @@ function RevaRTG:access(conf)
 
   -- Later hops carry Txn-Token; Reva derives the subject (the token's agent)
   -- and the principal from it, so no subject or principal is sent. The first
-  -- call of a turn (no prior token) sends the User from the JWT.
+  -- call of a turn (no prior token) sends the User from the JWT as the
+  -- principal. The subject is that user too, unless the JWT names an agent
+  -- acting for them (see resolve_agent): then the subject is the Agent.
   --
   -- transmission.role is the speaker Reva records for the turn. Earlier user
   -- requests are recalled only from hops with role=user, so the first call (the
-  -- end user's utterance) is "user". Later hops stay "agent".
+  -- end user's utterance) is "user". Later hops, and a first call made by an
+  -- agent, are "agent": its request is not the user's utterance.
+  local agent = nil
+  if prior_txn == "" then
+    agent = resolve_agent(conf, user)
+  end
   local hop_role = "agent"
   if prior_txn == "" then
-    hop_role = "user"
+    hop_role = agent and "agent" or "user"
   elseif type(call.role) == "string" and call.role ~= "" then
     hop_role = call.role
   end
@@ -1612,8 +1662,12 @@ function RevaRTG:access(conf)
     },
   }
   if prior_txn == "" then
-    a2a.subject   = { type = "User", id = user }
+    a2a.subject   = agent and { type = "Agent", id = agent } or { type = "User", id = user }
     a2a.principal = { type = "User", id = user }
+    if agent then
+      kong.log.info("[reva-ai-runtime-authorization] first call by agent ", agent,
+                    " acting for ", user)
+    end
   else
     kong.log.info("[reva-ai-runtime-authorization] nested hop: omitting body subject/principal; ",
                   "prior txn token present (", #prior_txn, " bytes)")
@@ -1670,8 +1724,9 @@ function RevaRTG:access(conf)
   end
 
   local started = ngx.now()
+  local user_bearer = bearer_token(conf) or ""
   local res, err = call_rtg(conf, payload, traceparent, request_id,
-                            header_token("authorization"),
+                            user_bearer,
                             prior_txn,
                             thread_id)
   -- Reva turns a whole request away (HTTP 400) when one context pair is outside
@@ -1684,7 +1739,7 @@ function RevaRTG:access(conf)
     a2a.context = nil
     payload = cjson.encode(root)
     res, err = call_rtg(conf, payload, traceparent, request_id,
-                        header_token("authorization"),
+                        user_bearer,
                         prior_txn,
                         thread_id)
   end

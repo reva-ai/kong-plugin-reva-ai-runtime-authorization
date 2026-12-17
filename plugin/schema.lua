@@ -59,6 +59,11 @@ return {
           } },
 
           -- Identity: who the call is attributed to ───────────────────────
+          { jwt_header = {
+              description = "Request header that carries the user's JWT, with or without a `Bearer` prefix. Default `Authorization`. Change it when that header holds a gateway key rather than the end-user JWT.",
+              type = "string",
+              default = "Authorization",
+          } },
           { jwt_user_claim = {
               description = "JWT claim read from the bearer token to identify the user. Common values are `sub`, `preferred_username` and `cognito:username`.",
               type = "string",
@@ -68,6 +73,15 @@ return {
               description = "JWT claim holding the user's group memberships, sent to Reva Trust Guardian as groups a policy can match. Use `roles` for RBAC tokens, `realm_access.roles` for Keycloak, or `cognito:groups` for Cognito.",
               type = "string",
               default = "groups",
+          } },
+          { actor_claim = {
+              description = "JWT claim that names the agent acting for the user, as a dotted path. Default `act.sub`, the current actor in an OAuth token exchange token. When the token names an agent, the first call is evaluated as that agent acting for the user.",
+              type = "string",
+              default = "act.sub",
+          } },
+          { actor_client_claim = {
+              description = "JWT claim holding the OAuth client, such as `azp` or `client_id`, used to name the agent when the token has no `act`. Leave it unset unless every caller on the route is an agent: a person's own app has a client too.",
+              type = "string",
           } },
 
           -- Reading the payload ───────────────────────────────────────────
