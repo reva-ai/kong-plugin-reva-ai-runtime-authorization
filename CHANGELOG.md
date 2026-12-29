@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.4.1
+
+- Sends `X-Principal-Claim` to Reva with the user's JWT, naming the claim
+  `jwt_user_claim` selects (`sub` by default, sent too). Reva reads the user
+  from the JWT by that claim and stores that user in the transaction token that
+  later hops carry, so with a claim such as `oid` the nested hops see the same
+  user as the first call. Before, Reva read `sub` whatever `jwt_user_claim` was
+  set to, because the body's principal is not used. Reva is strict: a token that
+  lacks the claim, or holds it as something other than a plain string, is
+  refused as `principal_claim_missing`. A dotted path is not supported by Reva.
+  A call with no user JWT sends no header.
+- Installs from the packed rock, `kong-plugin-reva-ai-runtime-authorization-2.4.1-1.all.rock`.
+
 ## 2.4.0
 
 - Names the agent acting for the user on the first call of a turn. When the

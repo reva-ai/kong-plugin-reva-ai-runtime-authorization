@@ -720,6 +720,11 @@ do
         a and a.entities == nil and a.subject == nil and a.principal == nil)
   check("  and the JWT goes to Reva with the token", t.captured.headers["Authorization"] ~= nil
         and t.captured.headers["Txn-Token"] == "prior-token")
+  check("  and the claim that names the user goes with it, `sub` by default",
+        t.captured.headers["X-Principal-Claim"] == "sub")
+
+  a, t = call("id-no-jwt-no-claim-header", { authorization = "", ["txn-token"] = "prior-token" })
+  check("a later hop with no JWT sends no X-Principal-Claim", t.captured.headers["X-Principal-Claim"] == nil)
 
   -- jwt_header / jwt_user_claim: both are configurable.
   do
@@ -736,6 +741,8 @@ do
           a and a.subject.id == "bob" and a.principal.id == "bob")
     check("  the JWT still goes to Reva as Authorization",
           t.captured.headers["Authorization"] ~= nil)
+    check("  and Reva is told to read that claim: X-Principal-Claim is preferred_username",
+          t.captured.headers["X-Principal-Claim"] == "preferred_username")
 
     a, t = call("id-custom-raw-jwt", {
       authorization = "Bearer " .. jwt_with({ preferred_username = "from-auth" }),

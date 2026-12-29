@@ -15,12 +15,13 @@ import json
 import os
 import re
 import sys
+import subprocess
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLUGIN_DIR = os.path.join(ROOT, "plugin")
-ROCKSPEC_NAME = "kong-plugin-reva-ai-runtime-authorization-2.4.0-1.rockspec"
-ROCK_NAME = "kong-plugin-reva-ai-runtime-authorization-2.4.0-1.all.rock"
+ROCKSPEC_NAME = "kong-plugin-reva-ai-runtime-authorization-2.4.1-1.rockspec"
+ROCK_NAME = "kong-plugin-reva-ai-runtime-authorization-2.4.1-1.all.rock"
 SKIP_DIRS = {"__pycache__", ".git", "tools"}
 SKIP_NAMES = {".DS_Store"}
 BINARY_EXT = {".rock", ".pyc", ".png", ".jpg", ".gif"}
@@ -194,8 +195,8 @@ check_min_version()
 print("\nConsistency checks (delegated)")
 for script, label in [("gen-schema-json.py", "schema.json matches schema.lua"),
                       ("build-rock.py", "packed rock matches plugin/ sources")]:
-    rc = os.system("python3 %s --check >/dev/null 2>&1"
-                   % os.path.join(ROOT, "tools", script))
+    rc = subprocess.run([sys.executable, os.path.join(ROOT, "tools", script), "--check"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
     if rc == 0:
         print("  ok    %s" % label)
     else:
