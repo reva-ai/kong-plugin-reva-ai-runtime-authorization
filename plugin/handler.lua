@@ -81,7 +81,7 @@ local RevaRTG = {
   -- transformer plugins (request-transformer 801) so we evaluate the request
   -- as the client actually sent it.
   PRIORITY = 1000,
-  VERSION  = "2.4.0",
+  VERSION  = "2.4.1",
 }
 
 
@@ -1353,6 +1353,10 @@ local function call_rtg(conf, payload, traceparent, request_id, user_bearer, txn
   }
   if looks_like_jwt(user_bearer) then
     headers["Authorization"] = "Bearer " .. user_bearer
+    -- Reva reads the user from this JWT itself, by the claim named here, and
+    -- stores that user in the transaction token the later hops carry. Without
+    -- the header it reads `sub`. Sent whatever the claim is, `sub` included.
+    headers["X-Principal-Claim"] = conf.jwt_user_claim or "sub"
   end
   if type(txn_token) == "string" and txn_token ~= "" then
     headers["Txn-Token"] = txn_token

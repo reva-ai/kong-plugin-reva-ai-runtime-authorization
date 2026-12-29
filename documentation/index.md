@@ -275,7 +275,7 @@ the streaming settings. {{site.konnect_short_name}} receives only the schema.
    Debian and Ubuntu, `apt-get install -y unzip`):
 
    ```sh
-   luarocks install kong-plugin-reva-ai-runtime-authorization-2.4.0-1.all.rock
+   luarocks install kong-plugin-reva-ai-runtime-authorization-2.4.1-1.all.rock
    ```
 
 1. Append `reva-ai-runtime-authorization` to the `plugins` field in

@@ -23,7 +23,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLUGIN = os.path.join(ROOT, "plugin")
 NAME = "kong-plugin-reva-ai-runtime-authorization"
-VERSION = "2.4.0-1"
+VERSION = "2.4.1-1"
 PLUGIN_NAME = "reva-ai-runtime-authorization"
 
 ROCKSPEC = "%s-%s.rockspec" % (NAME, VERSION)
@@ -45,7 +45,8 @@ DIRS = ["lua/", "lua/kong/", "lua/kong/plugins/", "%s/" % LUA_DIR, "doc/"]
 
 def md5(path):
     with open(path, "rb") as fh:
-        return hashlib.md5(fh.read()).hexdigest()
+        # rock_manifest records md5 sums (the luarocks format); not used for security.
+        return hashlib.md5(fh.read(), usedforsecurity=False).hexdigest()
 
 
 def manifest():

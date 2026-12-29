@@ -216,7 +216,7 @@ in the policy form.
 | Field | Default | Description |
 |---|---|---|
 | `jwt_header` | `Authorization` | Request header that carries the user's JWT, with or without a `Bearer` prefix. Change it when that header holds a gateway key rather than the end-user JWT. |
-| `jwt_user_claim` | `sub` | JWT claim read from the bearer token to identify the user. Common values are `sub`, `preferred_username` and `cognito:username`. |
+| `jwt_user_claim` | `sub` | JWT claim read from the bearer token to identify the user. Common values are `sub`, `preferred_username` and `cognito:username`. Its name is also sent to Reva as `X-Principal-Claim` with the user's JWT, so Reva reads the same claim and stores that user in the transaction token that later hops carry. A claim that is missing from the token, or is not a plain string, is refused by Reva as `principal_claim_missing`. |
 | `jwt_groups_claim` | `groups` | JWT claim holding the user's group memberships, sent to Reva Trust Guardian as groups a policy can match. Use `roles` for RBAC tokens, `realm_access.roles` for Keycloak, or `cognito:groups` for Cognito. |
 | `actor_claim` | `act.sub` | JWT claim that names the agent acting for the user, as a dotted path. Default `act.sub`, the current actor in an OAuth token exchange token. When the token names an agent, the first call is evaluated as that agent acting for the user. |
 | `actor_client_claim` | unset | JWT claim holding the OAuth client, such as `azp` or `client_id`, used to name the agent when the token has no `act`. Leave it unset unless every caller on the route is an agent: a person's own app has a client too. |
@@ -262,13 +262,13 @@ Custom Policy with `type` `installed`, sending only `schema.lua` as `schema`:
 
 ```sh
 luarocks make
-luarocks pack kong-plugin-reva-ai-runtime-authorization 2.4.0-1
+luarocks pack kong-plugin-reva-ai-runtime-authorization 2.4.1-1
 ```
 
 Then on each data plane node:
 
 ```sh
-luarocks install kong-plugin-reva-ai-runtime-authorization-2.4.0-1.all.rock
+luarocks install kong-plugin-reva-ai-runtime-authorization-2.4.1-1.all.rock
 ```
 
 and add `reva-ai-runtime-authorization` to the `plugins` directive in
